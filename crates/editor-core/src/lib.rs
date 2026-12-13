@@ -6,6 +6,7 @@
 use std::{collections::VecDeque, ops::Range};
 
 mod lines;
+mod literal;
 mod multi;
 pub use lines::LineCommand;
 pub use multi::AddCursor;
@@ -99,7 +100,7 @@ impl TextSnapshot {
         let mut wrap = None;
         let mut candidate = None;
         let mut total = 0;
-        for (byte, _) in self.text.to_string().match_indices(query) {
+        literal::scan(self.text.slice(..), query, |byte| {
             total += 1;
             if backwards || wrap.is_none() {
                 wrap = Some((byte, total));
@@ -109,7 +110,8 @@ impl TextSnapshot {
             {
                 candidate = Some((byte, total));
             }
-        }
+            false
+        });
         let (byte, ordinal) = candidate.or(wrap)?;
         Some(SearchHit {
             range: self.text.byte_to_char(byte)..self.text.byte_to_char(byte + query.len()),
@@ -126,15 +128,15 @@ impl TextSnapshot {
         if query.is_empty() {
             return result;
         }
-        let text = self.text.to_string();
-        for (offset, matched) in text.match_indices(query) {
+        literal::scan(self.text.slice(..), query, |offset| {
             result.total += 1;
             if result.ranges.len() < limit {
                 result.ranges.push(
-                    self.text.byte_to_char(offset)..self.text.byte_to_char(offset + matched.len()),
+                    self.text.byte_to_char(offset)..self.text.byte_to_char(offset + query.len()),
                 );
             }
-        }
+            false
+        });
         result
     }
 

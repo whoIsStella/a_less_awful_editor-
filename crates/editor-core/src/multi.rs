@@ -96,19 +96,19 @@ impl EditorBuffer {
                     return;
                 }
                 let query = self.selected_text();
-                let source = self.text.to_string();
-                let split = self.text.char_to_byte(range.end);
                 let mut taken = self.selections().map(|s| s.range()).collect::<Vec<_>>();
                 taken.sort_by_key(|r| r.start);
-                let Some(offset) = source[split..]
-                    .match_indices(&query)
-                    .map(|(i, _)| i + split)
-                    .chain(source[..split].match_indices(&query).map(|(i, _)| i))
-                    .map(|i| self.text.byte_to_char(i))
-                    .find(|start| {
-                        let i = taken.partition_point(|r| r.end <= *start);
+                let find = |part: std::ops::Range<usize>| {
+                    let slice = self.text.slice(part.clone());
+                    let offset = |byte| part.start + slice.byte_to_char(byte);
+                    super::literal::scan(slice, &query, |byte| {
+                        let start = offset(byte);
+                        let i = taken.partition_point(|r| r.end <= start);
                         taken.get(i).is_none_or(|r| r.start >= start + range.len())
                     })
+                    .map(offset)
+                };
+                let Some(offset) = find(range.end..self.len_chars()).or_else(|| find(0..range.end))
                 else {
                     return;
                 };
@@ -434,6 +434,19 @@ mod tests {
         b.undo();
         assert_eq!(b.selections().count(), 2);
     }
+    #[test]
+    fn next_occurrence_wraps_across_unicode_rope_slices() {
+        let gap = "🦀".repeat(40_000);
+        let mut b = EditorBuffer::with_text(&format!("🐈α{gap}🐈α{gap}🐈α"));
+        b.set_selection(40_002, 40_004);
+        b.add_cursor(AddCursor::NextMatch);
+        assert_eq!(b.selection().range(), 80_004..80_006);
+        b.add_cursor(AddCursor::NextMatch);
+        assert_eq!(b.selection().range(), 0..2);
+        b.add_cursor(AddCursor::NextMatch);
+        assert_eq!(b.selections().count(), 3);
+    }
+
     #[test]
     fn occurrences_wrap_atomic_history_and_paste() {
         let mut b = EditorBuffer::with_text("λa λa λa");

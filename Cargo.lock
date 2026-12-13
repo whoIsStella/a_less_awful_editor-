@@ -64,6 +64,7 @@ dependencies = [
 name = "ale-editor-core"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "ropey",
  "unicode-segmentation",
 ]

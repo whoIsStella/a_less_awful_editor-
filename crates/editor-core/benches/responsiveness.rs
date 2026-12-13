@@ -48,7 +48,7 @@ fn main() {
     for _ in 1..128 {
         b.add_cursor(AddCursor::Below);
     }
-    ok &= measure("insert_undo_128_carets", 20_000, || {
+    ok &= measure("insert_undo_128_carets", 2_000, || {
         b.insert("let ");
         assert_eq!(black_box(b.selections().count()), 128);
         assert!(b.undo());
@@ -56,9 +56,15 @@ fn main() {
     });
     let mut source = "let x = 123456;\n".repeat(524288);
     source.push_str("🦀needle");
-    let b = EditorBuffer::with_text(&source);
+    let mut b = EditorBuffer::with_text(&source);
+    ok &= measure("select_next_8mib", 2_000, || {
+        b.set_selection(0, 3);
+        b.add_cursor(AddCursor::NextMatch);
+        assert_eq!(black_box(b.selection().range()), 16..19);
+        assert_eq!(b.selections().count(), 2);
+    });
     let snap = b.text_snapshot();
-    ok &= measure("find_last_8mib", 100_000, || {
+    ok &= measure("find_last_8mib", 25_000, || {
         let hit = snap.navigate_literal("needle", 0..0, false).unwrap();
         assert_eq!(black_box(hit.range.end), b.len_chars());
     });
