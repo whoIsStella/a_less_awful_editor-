@@ -7,8 +7,7 @@ Built in Rust with GPUI. Local files, local tools, no account.
 
 The direction is Ghidra’s depth, Zed’s speed and Emacs’s reach: a compact IDE for
 ordinary code, large refactors, hardware logic, firmware and systems work.
-QEMU/KVM management, hardware design tools and project-wide refactoring are
-still ahead. They are not features you can use today.
+QEMU/KVM management and hardware design tools are still ahead.
 
 ## What works now
 
@@ -18,7 +17,8 @@ Open a C, C++ or Rust file for incremental Tree-sitter highlighting. Use
 [editing guide](docs/scratch-editor.md#code-editing) for setup and limits.
 
 Use **Ctrl+D** or Alt-click to edit multiple locations. The **Language** panel
-connects to clangd or rust-analyzer. **Git** reviews and stages changes by
+connects to clangd or rust-analyzer for completion, navigation and cross-file
+rename previews. **Git** reviews and stages changes by
 file or hunk. **Debug** launches a local program through LLDB. See the
 [IDE guide](docs/ide.md) for installation, controls and safety limits.
 
@@ -80,6 +80,7 @@ Inspection and byte patching work without it.
 | --- | --- |
 | Select next occurrence / add caret | Ctrl+D / Alt-click |
 | Complete / hover | Ctrl+Space / Ctrl+Shift+H |
+| Preview symbol rename | F2 |
 | Definition / references / outline | F12 / Shift+F12 / Ctrl+Alt+O |
 | Review staged and working changes | View → Git Changes |
 | Toggle breakpoint / launch or continue | F9 / F5 |

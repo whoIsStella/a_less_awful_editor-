@@ -6,8 +6,8 @@ use ale_ui::{
     AppShell, Close, CommandPalette, CompleteWord, DebugLaunch, DebugPause, DebugStop,
     DocumentOutline, Find, FindNext, FindPrevious, FindWorkspace, FocusEditor, FocusTerminal,
     FormatDocument, GoToLine, InspectBinary, NewDocument, NextDocument, Open, OpenFolder, OpenMenu,
-    QuickOpen, Quit, Save, SaveAs, ShowAssembly, ShowBytes, ShowEditor, ShowOverview, StepInto,
-    StepOut, StepOver, SymbolDefinition, SymbolHover, SymbolReferences, ToggleBreakpoint,
+    QuickOpen, Quit, RenameSymbol, Save, SaveAs, ShowAssembly, ShowBytes, ShowEditor, ShowOverview,
+    StepInto, StepOut, StepOver, SymbolDefinition, SymbolHover, SymbolReferences, ToggleBreakpoint,
     TogglePanels,
 };
 use gpui::{
@@ -86,6 +86,7 @@ fn main() {
             KeyBinding::new("alt-shift-f", FormatDocument, None),
             KeyBinding::new(&format!("{modifier}-space"), CompleteWord, None),
             KeyBinding::new(&format!("{modifier}-alt-o"), DocumentOutline, None),
+            KeyBinding::new("f2", RenameSymbol, None),
             KeyBinding::new("f12", SymbolDefinition, None),
             KeyBinding::new("shift-f12", SymbolReferences, None),
             KeyBinding::new(&format!("{modifier}-shift-h"), SymbolHover, None),

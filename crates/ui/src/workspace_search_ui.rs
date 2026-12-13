@@ -14,6 +14,7 @@ pub(super) struct SearchState {
     pub(super) replacement: Entity<EditorView>,
     selected: Vec<bool>,
     preview: Vec<PreviewFile>,
+    semantic: bool,
     undo: Vec<UndoFile>,
     outcomes: Vec<String>,
     current_file: bool,
@@ -59,6 +60,34 @@ fn snippets(plan: &workspace_replace::FilePlan) -> Vec<String> {
         .collect()
 }
 
+/// A rename often has dozens of identical deltas. Include the original source
+/// around each occurrence, bounded even for generated code on a single line.
+fn rename_snippets(plan: &workspace_replace::FilePlan) -> Vec<String> {
+    let buffer = ale_editor_core::EditorBuffer::with_text(&plan.before);
+    plan.edits
+        .iter()
+        .map(|edit| {
+            let pos = buffer.position(edit.range.start);
+            let start = edit.range.start.saturating_sub(pos.column.min(32));
+            let end = (edit.range.end + 32).min(buffer.len_chars());
+            let before = buffer
+                .text_in_range(start..edit.range.start)
+                .unwrap_or_default();
+            let after = buffer
+                .text_in_range(edit.range.end..end)
+                .unwrap_or_default();
+            let after = after.split(['\r', '\n']).next().unwrap_or_default();
+            let old = buffer.text_in_range(edit.range.clone()).unwrap_or_default();
+            format!(
+                "Line {} · column {}\n− {before}{old}{after}\n+ {before}{}{after}",
+                pos.line + 1,
+                pos.column + 1,
+                edit.replacement
+            )
+        })
+        .collect()
+}
+
 fn preview_bytes(plan: &workspace_replace::FilePlan) -> Option<usize> {
     let edit_bytes = plan
         .edits
@@ -88,6 +117,7 @@ fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
 
 impl SearchState {
     pub(super) fn clear_preview(&mut self) {
+        self.semantic = false;
         self.preview.clear();
     }
     pub fn new(cx: &mut Context<AppShell>) -> Self {
@@ -99,6 +129,7 @@ impl SearchState {
             replacement: cx.new(|cx| EditorView::input("", cx)),
             selected: Vec::new(),
             preview: Vec::new(),
+            semantic: false,
             undo: Vec::new(),
             outcomes: Vec::new(),
             current_file: false,
@@ -123,7 +154,7 @@ impl AppShell {
             cancel.store(true, Ordering::Relaxed);
         }
         self.workspace_search.generation = self.workspace_search.generation.wrapping_add(1);
-        self.workspace_search.preview.clear();
+        self.workspace_search.clear_preview();
     }
 
     pub(super) fn show_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -240,6 +271,58 @@ impl AppShell {
         cx.notify();
     }
 
+    pub(crate) fn preview_symbol_rename(&mut self, rename: ide::Rename, cx: &mut Context<Self>) {
+        if self.busy || self.path.as_ref() != Some(&rename.source) {
+            return;
+        }
+        self.cancel_workspace_search();
+        let generation = self.workspace_search.generation;
+        self.busy = true;
+        self.status = "Checking rename locations…".into();
+        let work = cx.background_executor().spawn(async move {
+            let mut plans = Vec::new();
+            for (plan, version) in rename.plans()? {
+                let snippets = rename_snippets(&plan);
+                plans.push(PreviewFile {
+                    plan,
+                    version: Some(version),
+                    snippets,
+                });
+            }
+            Ok::<_, String>(plans)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+                cx.notify();
+                if s.workspace_search.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(plans) => {
+                        s.quick_open.close();
+                        let state = &mut s.workspace_search;
+                        state.visible = true;
+                        state.active_entity = None;
+                        state.report = None;
+                        state.preview_page = 0;
+                        state.outcomes.clear();
+                        state.semantic = true;
+                        state.preview = plans;
+                        state.root = s.explorer_tree.root.clone();
+                        let count: usize = state.preview.iter().map(|p| p.snippets.len()).sum();
+                        s.status = format!(
+                            "{count} edits across {} files. Apply opens unsaved changes for review.",
+                            state.preview.len()
+                        );
+                    }
+                    Err(error) => s.status = error,
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
     fn preview_replacements(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.workspace_search.root != self.explorer_tree.root {
             return;
@@ -399,6 +482,7 @@ impl AppShell {
                     return;
                 }
                 this.workspace_search.preview_page = 0;
+                this.workspace_search.semantic = false;
                 this.workspace_search.preview = plans;
                 this.status = if errors.is_empty() {
                     format!(
@@ -423,6 +507,7 @@ impl AppShell {
         if self.busy || self.workspace_search.preview.is_empty() {
             return;
         }
+        let semantic = std::mem::take(&mut self.workspace_search.semantic);
         let plans = std::mem::take(&mut self.workspace_search.preview);
         let generation = self.workspace_search.generation;
         let active_entity = self.workspace_search.active_entity;
@@ -443,6 +528,37 @@ impl AppShell {
                 this.busy = false;
                 if this.workspace_search.generation != generation {
                     return;
+                }
+                if semantic {
+                    // A partial rename would leave call sites inconsistent. Check all
+                    // disk versions, open buffers and tab capacity before the first edit.
+                    let mut additional = 0;
+                    for (preview, current) in &checked {
+                        let matches_disk = matches!(
+                            current, Some(Ok(file)) if Some(&file.version) == preview.version.as_ref()
+                        );
+                        let existing = std::iter::once((&this.path, &this.editor))
+                            .chain(this.documents.iter().map(|d| (&d.path, &d.editor)))
+                            .find(|(path, _)| {
+                                path.as_ref().is_some_and(|p| same_path(p, &preview.plan.path))
+                            });
+                        if !matches_disk
+                            || existing.is_some_and(|(_, e)| e.read(cx).text() != preview.plan.before)
+                        {
+                            this.status = format!(
+                                "Rename cancelled. {} changed or has unsaved edits.",
+                                preview.plan.path.display()
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        additional += usize::from(existing.is_none());
+                    }
+                    if additional + this.documents.len() + 1 > 32 {
+                        this.status = "Rename cancelled. Close other tabs to make room.".into();
+                        cx.notify();
+                        return;
+                    }
                 }
                 let mut applied = Vec::new();
                 let mut failures = Vec::new();
@@ -806,7 +922,11 @@ impl AppShell {
                         div()
                             .flex()
                             .justify_between()
-                            .child("Workspace Search")
+                            .child(if self.workspace_search.semantic {
+                                "Rename symbol"
+                            } else {
+                                "Workspace Search"
+                            })
                             .child(
                                 div()
                                     .id("close-search")
@@ -819,130 +939,155 @@ impl AppShell {
                                     })),
                             ),
                     )
-                    .child(
-                        toggle(
-                            if self.workspace_search.current_file {
-                                "Scope: current file"
-                            } else {
-                                "Scope: workspace"
-                            },
-                            self.workspace_search.current_file,
+                    .when(!self.workspace_search.semantic, |view| {
+                        view.child(
+                            toggle(
+                                if self.workspace_search.current_file {
+                                    "Scope: current file"
+                                } else {
+                                    "Scope: workspace"
+                                },
+                                self.workspace_search.current_file,
+                            )
+                            .id("search-scope")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workspace_search.current_file =
+                                    !this.workspace_search.current_file;
+                                this.cancel_workspace_search();
+                                this.workspace_search.report = None;
+                                this.workspace_search.preview.clear();
+                                cx.notify();
+                            })),
                         )
-                        .id("search-scope")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace_search.current_file =
-                                !this.workspace_search.current_file;
-                            this.cancel_workspace_search();
-                            this.workspace_search.report = None;
-                            this.workspace_search.preview.clear();
-                            cx.notify();
-                        })),
-                    )
-                    .child(input("Search", self.workspace_search.query.clone()))
-                    .child(input(
-                        "Replace with",
-                        self.workspace_search.replacement.clone(),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child(
-                                toggle("Case", self.workspace_search.case_sensitive)
-                                    .id("case")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.workspace_search.case_sensitive =
-                                            !this.workspace_search.case_sensitive;
+                        .child(input("Search", self.workspace_search.query.clone()))
+                        .child(input(
+                            "Replace with",
+                            self.workspace_search.replacement.clone(),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(
+                                    toggle("Case", self.workspace_search.case_sensitive)
+                                        .id("case")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.workspace_search.case_sensitive =
+                                                !this.workspace_search.case_sensitive;
+                                            this.cancel_workspace_search();
+                                            this.workspace_search.report = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    toggle("Word", self.workspace_search.whole_word)
+                                        .id("word")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.workspace_search.whole_word =
+                                                !this.workspace_search.whole_word;
+                                            this.cancel_workspace_search();
+                                            this.workspace_search.report = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    toggle("Regex", self.workspace_search.regex)
+                                        .id("regex")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.workspace_search.regex =
+                                                !this.workspace_search.regex;
+                                            this.cancel_workspace_search();
+                                            this.workspace_search.report = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(input(
+                            "Include globs",
+                            self.workspace_search.include.clone(),
+                        ))
+                        .child(input(
+                            "Exclude globs",
+                            self.workspace_search.exclude.clone(),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(toggle("Search", false).id("run-search").on_click(
+                                    cx.listener(|this, _, _, cx| this.run_workspace_search(cx)),
+                                ))
+                                .child(toggle("Cancel", false).id("cancel-search").on_click(
+                                    cx.listener(|this, _, _, cx| {
                                         this.cancel_workspace_search();
-                                        this.workspace_search.report = None;
+                                        this.status = "Search cancelled.".into();
                                         cx.notify();
-                                    })),
-                            )
-                            .child(
-                                toggle("Word", self.workspace_search.whole_word)
-                                    .id("word")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.workspace_search.whole_word =
-                                            !this.workspace_search.whole_word;
+                                    }),
+                                )),
+                        )
+                    })
+                    .when(self.workspace_search.semantic, |view| {
+                        view.child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(toggle("Apply rename", true).id("apply-rename").on_click(
+                                    cx.listener(|this, _, _, cx| this.apply_replacements(cx)),
+                                ))
+                                .child(toggle("Cancel", false).id("cancel-rename").on_click(
+                                    cx.listener(|this, _, _, cx| {
                                         this.cancel_workspace_search();
-                                        this.workspace_search.report = None;
+                                        this.workspace_search.visible = false;
+                                        this.status = "Rename cancelled.".into();
                                         cx.notify();
-                                    })),
-                            )
-                            .child(
-                                toggle("Regex", self.workspace_search.regex)
-                                    .id("regex")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.workspace_search.regex = !this.workspace_search.regex;
-                                        this.cancel_workspace_search();
-                                        this.workspace_search.report = None;
+                                    }),
+                                )),
+                        )
+                    })
+                    .when(!self.workspace_search.semantic, |view| {
+                        view.child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(toggle("Preview", false).id("preview-replace").on_click(
+                                    cx.listener(|this, _, _, cx| this.preview_replacements(cx)),
+                                ))
+                                .child(toggle("Apply", false).id("apply-replace").on_click(
+                                    cx.listener(|this, _, _, cx| this.apply_replacements(cx)),
+                                ))
+                                .child(toggle("Undo all", false).id("undo-replace").on_click(
+                                    cx.listener(|this, _, _, cx| this.undo_replacements(cx)),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    toggle("Previous", false)
+                                        .id("previous-search-page")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.workspace_search.page =
+                                                this.workspace_search.page.saturating_sub(1);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(toggle("Next", false).id("next-search-page").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        if this.workspace_search.report.as_ref().is_some_and(
+                                            |report| {
+                                                (this.workspace_search.page + 1) * 100
+                                                    < report.matches.len()
+                                            },
+                                        ) {
+                                            this.workspace_search.page += 1;
+                                        }
                                         cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(input(
-                        "Include globs",
-                        self.workspace_search.include.clone(),
-                    ))
-                    .child(input(
-                        "Exclude globs",
-                        self.workspace_search.exclude.clone(),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(toggle("Search", false).id("run-search").on_click(
-                                cx.listener(|this, _, _, cx| this.run_workspace_search(cx)),
-                            ))
-                            .child(toggle("Cancel", false).id("cancel-search").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.cancel_workspace_search();
-                                    this.status = "Search cancelled.".into();
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child(toggle("Preview", false).id("preview-replace").on_click(
-                                cx.listener(|this, _, _, cx| this.preview_replacements(cx)),
-                            ))
-                            .child(toggle("Apply", false).id("apply-replace").on_click(
-                                cx.listener(|this, _, _, cx| this.apply_replacements(cx)),
-                            ))
-                            .child(toggle("Undo all", false).id("undo-replace").on_click(
-                                cx.listener(|this, _, _, cx| this.undo_replacements(cx)),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                toggle("Previous", false)
-                                    .id("previous-search-page")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.workspace_search.page =
-                                            this.workspace_search.page.saturating_sub(1);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(toggle("Next", false).id("next-search-page").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    if this.workspace_search.report.as_ref().is_some_and(|report| {
-                                        (this.workspace_search.page + 1) * 100
-                                            < report.matches.len()
-                                    }) {
-                                        this.workspace_search.page += 1;
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(format!("Page {}", self.workspace_search.page + 1)),
-                    )
+                                    }),
+                                ))
+                                .child(format!("Page {}", self.workspace_search.page + 1)),
+                        )
+                    })
                     .when(!self.workspace_search.preview.is_empty(), |view| {
                         view.child(
                             div()
@@ -995,7 +1140,19 @@ impl AppShell {
                                         div()
                                             .whitespace_normal()
                                             .text_size(px(11.0))
-                                            .child(path.display().to_string())
+                                            .child(
+                                                div().text_color(rgb(0x94bafa)).child(
+                                                    self.workspace_search
+                                                        .root
+                                                        .as_deref()
+                                                        .and_then(|root| {
+                                                            path.strip_prefix(root).ok()
+                                                        })
+                                                        .unwrap_or(path)
+                                                        .display()
+                                                        .to_string(),
+                                                ),
+                                            )
                                             .child(snippet.clone())
                                     }),
                             )
@@ -1249,6 +1406,66 @@ mod tests {
                     });
                 shell.open_search_result(index, window, cx);
                 assert!(shell.status.contains("changed since search"));
+            })
+        });
+    }
+    #[gpui::test]
+    fn semantic_preview_checks_every_file_before_applying(cx: &mut TestAppContext) {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.h");
+        let b = dir.path().join("b.c");
+        let text = "int original(void);\n";
+        for path in [&a, &b] {
+            std::fs::write(path, text).unwrap();
+        }
+        let change = |path: &PathBuf| {
+            json!({"textDocument":{"uri":url::Url::from_file_path(path).unwrap().as_str()},
+            "edits":[{"range":{"start":{"line":0,"character":4},"end":{"line":0,"character":12}},"newText":"updated"}]})
+        };
+        let rename = || ide::Rename {
+            root: dir.path().to_owned(),
+            source: a.clone(),
+            source_start: 4,
+            version: 1,
+            before: "original".into(),
+            after: "updated".into(),
+            edit: json!({"documentChanges":[change(&a),change(&b)]}),
+        };
+        let (shell, cx) = cx.add_window_view(AppShell::new);
+        cx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_document(persistence::load(&a).unwrap(), None, w, cx);
+                s.preview_symbol_rename(rename(), cx);
+            })
+        });
+        cx.run_until_parked();
+        std::fs::write(&b, "changed").unwrap();
+        cx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                assert_eq!(s.workspace_search.preview.len(), 2);
+                assert_eq!(
+                    s.workspace_search.preview[0].snippets[0],
+                    "Line 1 · column 5\n− int original(void);\n+ int updated(void);"
+                );
+                s.apply_replacements(cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(shell.read(cx).editor.read(cx).text(), text));
+        std::fs::write(&b, text).unwrap();
+        cx.update(|_, cx| shell.update(cx, |s, cx| s.preview_symbol_rename(rename(), cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| shell.update(cx, |s, cx| s.apply_replacements(cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                assert_eq!(s.workspace_search.undo.len(), 2);
+                assert_eq!(s.editor.read(cx).text(), "int updated(void);\n");
+                assert_eq!(std::fs::read_to_string(&a).unwrap(), text);
+                assert_eq!(std::fs::read_to_string(&b).unwrap(), text);
+                s.undo_replacements(cx);
+                assert_eq!(s.editor.read(cx).text(), text);
             })
         });
     }

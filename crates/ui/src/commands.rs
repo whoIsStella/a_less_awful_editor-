@@ -8,6 +8,7 @@ use gpui::{FocusHandle, KeyDownEvent};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Bar {
+    Rename,
     Find,
     Line,
 }
@@ -63,6 +64,7 @@ enum Command {
     Files,
     Git,
     StartLanguage,
+    RenameSymbol,
     DebugTool(ide::DebugAction),
     Symbol(ide::Feature),
     Refresh,
@@ -139,6 +141,7 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
             ("Focus Terminal", "Ctrl+Alt+T", Terminal),
         ],
         3 => vec![
+            ("Rename Symbol…", "F2", RenameSymbol),
             ("Start Language Server", "", StartLanguage),
             ("Autocomplete", "Ctrl+Space", Symbol(ide::Feature::Complete)),
             (
@@ -300,6 +303,11 @@ impl AppShell {
     }
     pub(super) fn run_command_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.commands.bar {
+            Some(Bar::Rename) => {
+                self.commands.bar = None;
+                self.focus_active(window, cx);
+                self.request_rename(self.commands.input.read(cx).text(), cx);
+            }
             Some(Bar::Find) => self.find_match(false, cx),
             Some(Bar::Line) => {
                 let text = self.commands.input.read(cx).text();
@@ -425,6 +433,7 @@ impl AppShell {
             PreviousMatch => self.find_match(true, cx),
             Git => self.git_refresh(cx),
             DebugTool(action) => self.debug_action(action, window, cx),
+            RenameSymbol => self.open_bar(Bar::Rename, window, cx),
             StartLanguage => self.start_language(window, cx),
             Symbol(feature) => self.language_request(feature, window, cx),
             Files => {
@@ -612,23 +621,26 @@ impl AppShell {
             .border_b_1()
             .border_color(rgb(0x2a313c))
             .bg(rgb(0x15191f))
-            .child(if bar == Bar::Find { "Find" } else { "Line" })
+            .child(match bar {
+                Bar::Rename => "New name",
+                Bar::Find => "Find",
+                Bar::Line => "Line",
+            })
             .child(
                 div()
                     .w(px(280.0))
                     .h(px(24.0))
                     .child(self.commands.input.clone()),
             )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(0x8590a3))
-                    .child(if bar == Bar::Find {
-                        "Enter / F3 next · Shift+F3 previous · Esc close"
-                    } else {
-                        "Line or line:column · Enter to go · Esc cancel"
-                    }),
-            )
+            .child(div().text_size(px(11.0)).text_color(rgb(0x8590a3)).child(
+                if bar == Bar::Rename {
+                    "Enter to preview symbol rename · Esc cancel"
+                } else if bar == Bar::Find {
+                    "Enter / F3 next · Shift+F3 previous · Esc close"
+                } else {
+                    "Line or line:column · Enter to go · Esc cancel"
+                },
+            ))
     }
 }
 

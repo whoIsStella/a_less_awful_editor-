@@ -44,8 +44,10 @@ fn button(
 }
 mod lsp;
 mod peer;
+mod rename;
 pub(crate) use debug::DebugAction;
 pub(crate) use lsp::Feature;
+pub(crate) use rename::Rename;
 
 impl Ide {
     pub(crate) fn reset_folder(&mut self) {
@@ -87,6 +89,9 @@ impl AppShell {
                             .stop(format!("{e} Check the server installation and restart."));
                         true
                     });
+                    if let Some(rename) = s.take_rename() {
+                        s.preview_symbol_rename(rename, cx);
+                    }
                     if s.ide.debugger.poll() || changed {
                         cx.notify();
                     }

@@ -74,6 +74,7 @@ actions!(
         StepOut,
         DebugStop,
         WatchSelection,
+        RenameSymbol,
         DocumentOutline,
         SymbolDefinition,
         SymbolReferences,
@@ -1010,6 +1011,9 @@ impl Render for AppShell {
             .on_action(cx.listener(|s, _: &CompleteWord, w, cx| {
                 s.language_request(ide::Feature::Complete, w, cx)
             }))
+            .on_action(
+                cx.listener(|s, _: &RenameSymbol, w, cx| s.open_bar(commands::Bar::Rename, w, cx)),
+            )
             .on_action(cx.listener(|s, _: &DocumentOutline, w, cx| {
                 s.language_request(ide::Feature::Outline, w, cx)
             }))

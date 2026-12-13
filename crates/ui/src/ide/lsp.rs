@@ -21,6 +21,7 @@ pub(crate) enum Feature {
     Definition,
     References,
     Outline,
+    Rename,
 }
 impl Feature {
     fn names(self) -> (&'static str, &'static str) {
@@ -28,6 +29,7 @@ impl Feature {
             Self::Complete => ("completion", "completionProvider"),
             Self::Hover => ("hover", "hoverProvider"),
             Self::Definition => ("definition", "definitionProvider"),
+            Self::Rename => ("rename", "renameProvider"),
             Self::Outline => ("documentSymbol", "documentSymbolProvider"),
             Self::References => ("references", "referencesProvider"),
         }
@@ -76,6 +78,8 @@ pub(super) struct Client {
     seq: u64,
     request: Option<(u64, Feature, usize, Instant)>,
     started: Instant,
+    naming: Option<(String, String)>,
+    rename: Option<Rename>,
     diagnostics: Vec<(Range<usize>, String)>,
     results: Vec<Location>,
     info: String,
@@ -232,7 +236,6 @@ impl Client {
                 "ALE_CLANGD",
                 "clangd",
                 vec![
-                    "--background-index=false".into(),
                     "--header-insertion=never".into(),
                     "--enable-config=false".into(),
                 ],
@@ -262,6 +265,8 @@ impl Client {
             seq: 1,
             request: None,
             started: Instant::now(),
+            naming: None,
+            rename: None,
             diagnostics: vec![],
             results: vec![],
             info: "Initializing…".into(),
@@ -282,6 +287,8 @@ impl Client {
         Ok(())
     }
     fn invalidate(&mut self) {
+        self.naming = None;
+        self.rename = None;
         self.diagnostics.clear();
         self.results.clear();
         self.info.clear();
@@ -338,6 +345,9 @@ impl Client {
             .as_ref()
             .ok_or("Open a matching source file inside the server workspace.")?;
         let mut params = json!({"textDocument":{"uri":doc.uri.as_str()},"position":doc.position(caret).ok_or("Invalid cursor")?});
+        if feature == Feature::Rename {
+            params["newName"] = json!(self.naming.as_ref().ok_or("Enter the new name first.")?.1);
+        }
         if feature == Feature::Outline {
             params = json!({"textDocument":{"uri":doc.uri.as_str()}});
         }
@@ -387,8 +397,8 @@ impl Client {
                             range,
                             format!(
                                 "{kind}  ·  {}:{}  {}",
-                                d["range"]["start"]["line"].as_u64()? + 1,
-                                d["range"]["start"]["character"].as_u64()? + 1,
+                                d["range"]["start"]["line"].as_u64()?.checked_add(1)?,
+                                d["range"]["start"]["character"].as_u64()?.checked_add(1)?,
                                 d["message"].as_str()?
                             ),
                         ))
@@ -448,6 +458,20 @@ impl Client {
                                 content.to_string()
                             }
                         });
+                }
+                Feature::Rename => {
+                    if let Some((before, after)) = self.naming.take() {
+                        self.rename = Some(Rename {
+                            root: self.root.clone(),
+                            source: doc.uri.to_file_path().map_err(|_| "Invalid source path")?,
+                            source_start: caret,
+                            version: self.version,
+                            before,
+                            after,
+                            edit: result.clone(),
+                        });
+                    }
+                    self.info.clear();
                 }
                 Feature::Outline => {
                     self.results.clear();
@@ -569,6 +593,58 @@ fn stamp(editor: &Entity<EditorView>, cx: &Context<AppShell>) -> Stamp {
 }
 
 impl AppShell {
+    pub(super) fn take_rename(&mut self) -> Option<Rename> {
+        self.ide.language.client.as_mut()?.rename.take()
+    }
+    pub(crate) fn request_rename(&mut self, after: String, cx: &mut Context<Self>) {
+        self.panel = Panel::Language;
+        self.panels_visible = true;
+        let request = || -> Result<(), String> {
+            let view = self.editor.read(cx);
+            if self.busy
+                || view.cursor_count() != 1
+                || view.is_dirty()
+                || self.documents.iter().any(|d| d.editor.read(cx).is_dirty())
+            {
+                return Err("Use one caret and save edits in all tabs before renaming.".into());
+            }
+            if !rename::identifier(&after) {
+                return Err("Enter a valid identifier.".into());
+            }
+            let caret = view.selection().head;
+            let state = &mut self.ide.language;
+            state.sync(&self.editor, self.path.as_deref(), cx)?;
+            state.pending_auto = None;
+            let client = state
+                .client
+                .as_mut()
+                .ok_or("Start a language server before renaming.")?;
+            let doc = client
+                .document
+                .as_ref()
+                .ok_or("Wait for a matching language server.")?;
+            let (start, mut before) = doc.snapshot.identifier_prefix(caret);
+            before.extend(
+                view.text()
+                    .chars()
+                    .skip(caret)
+                    .take_while(|c| c.is_alphanumeric() || *c == '_'),
+            );
+            if !rename::identifier(&before) || before == after {
+                return Err("Place the caret on a symbol and choose a different name.".into());
+            }
+            client.naming = Some((before, after));
+            client.ask(Feature::Rename, start)
+        };
+        self.status = match request() {
+            Ok(()) => {
+                self.ide.language.message.clear();
+                String::new()
+            }
+            Err(e) => e,
+        };
+        cx.notify();
+    }
     pub(crate) fn start_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panel = Panel::Language;
         self.panels_visible = true;
@@ -896,6 +972,10 @@ impl AppShell {
                     .on_click(cx.listener(move |s, _, w, cx| s.language_request(action, w, cx))),
             );
         }
+        toolbar = toolbar.child(
+            button("lsp-rename", "Rename")
+                .on_click(cx.listener(|s, _, w, cx| s.open_bar(commands::Bar::Rename, w, cx))),
+        );
         let mut list = div()
             .id("language-results")
             .flex_1()
@@ -1078,6 +1158,16 @@ mod tests {
                 until(&mut c, |c| c.request.is_none());
                 assert!(c.results.len() >= 2, "{}", c.info);
                 assert!(c.diagnostics.is_empty());
+                c.naming = Some(("answer".into(), "solution".into()));
+                c.ask(Feature::Rename, 4).unwrap();
+                until(&mut c, |c| c.request.is_none());
+                let plans = c
+                    .rename
+                    .take()
+                    .unwrap_or_else(|| panic!("{}", c.info))
+                    .plans()
+                    .unwrap();
+                assert_eq!(plans[0].0.after, good.replace("answer", "solution"));
             } else {
                 c.sync(
                     &path,
@@ -1096,5 +1186,107 @@ mod tests {
             c.close().unwrap();
             assert!(c.document.is_none());
         }
+    }
+    #[test]
+    #[ignore = "requires clangd with a local background index"]
+    fn clangd_rename_tracks_declarations_and_skips_shadowed_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("lib.c");
+        let main = root.join("main.c");
+        let body = "#include \"api.h\"\nint answer(void){return 42;}\n";
+        std::fs::write(root.join("api.h"), "int answer(void);\n").unwrap();
+        std::fs::write(&source, body).unwrap();
+        std::fs::write(&main,"#include \"api.h\"\nint other(void){int answer=9; return answer;}\nint main(void){return answer();}\n").unwrap();
+        let commands = [&source, &main].map(
+            |path| json!({"directory":root,"file":path,"arguments":["/usr/bin/cc","-c",path]}),
+        );
+        std::fs::write(
+            root.join("compile_commands.json"),
+            serde_json::to_vec(&commands).unwrap(),
+        )
+        .unwrap();
+        let mut client = Client::start(root.into(), false).unwrap();
+        until(&mut client, |c| c.capabilities.is_some());
+        client
+            .sync(&source, SyntaxLanguage::C, buffer(body))
+            .unwrap();
+        let caret = body.find("answer").unwrap();
+        let start = Instant::now();
+        loop {
+            client.ask(Feature::References, caret).unwrap();
+            until(&mut client, |c| c.request.is_none());
+            if client.results.iter().any(|location| location.path == main) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(12), "{}", client.info);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        client.naming = Some(("answer".into(), "solution".into()));
+        client.ask(Feature::Rename, caret).unwrap();
+        until(&mut client, |c| c.request.is_none());
+        let plans = client
+            .rename
+            .take()
+            .unwrap_or_else(|| panic!("{}", client.info))
+            .plans()
+            .unwrap();
+        assert_eq!(plans.len(), 3);
+        let edited = &plans.iter().find(|(f, _)| f.path == main).unwrap().0.after;
+        assert!(edited.contains("return solution();"));
+        assert!(edited.contains("int answer=9; return answer;"));
+    }
+    #[test]
+    #[ignore = "requires rust-analyzer, Cargo and rust-src"]
+    fn rust_analyzer_renames_symbol_and_completes_unsaved_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let path = root.join("src/lib.rs");
+        let good = "pub fn answer() -> u8 { 42 }\npub fn result() -> u8 { answer() }\n";
+        std::fs::write(&path, good).unwrap();
+        let mut client = Client::start(root.into(), true).unwrap();
+        until(&mut client, |c| c.capabilities.is_some());
+        let bad = good.replace(" { answer() }", " { ans }");
+        client
+            .sync(&path, SyntaxLanguage::Rust, buffer(&bad))
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            client
+                .ask(Feature::Complete, bad.rfind("ans").unwrap() + 3)
+                .unwrap();
+            let rows = until(&mut client, |c| c.request.is_none());
+            if rows.iter().any(|row| row.text.contains("answer")) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "{rows:?} {}",
+                client.info
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        client
+            .sync(&path, SyntaxLanguage::Rust, buffer(good))
+            .unwrap();
+        client.naming = Some(("answer".into(), "solution".into()));
+        client
+            .ask(Feature::Rename, good.find("answer").unwrap())
+            .unwrap();
+        until(&mut client, |c| c.request.is_none());
+        let rename = client
+            .rename
+            .take()
+            .unwrap_or_else(|| panic!("{}", client.info));
+        let plans = rename
+            .plans()
+            .unwrap_or_else(|e| panic!("{e} {}", rename.edit));
+        assert_eq!(plans[0].0.after, good.replace("answer", "solution"));
     }
 }

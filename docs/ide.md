@@ -56,7 +56,8 @@ An installed rustup proxy alone does not establish that the server component
 is available. Use the actual binary returned by `rustup which rust-analyzer`.
 For C and C++, put a compilation database named `compile_commands.json` where
 clangd can discover it, typically the project root. For example, a CMake
-project can generate it with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`.
+project can generate it with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`. clangd
+indexes the project in the background and may write an index cache.
 
 ## Completion, diagnostics and navigation
 
@@ -83,6 +84,22 @@ Source navigation uses the server's index, which can be incomplete while it
 loads. The client displays up to 100 diagnostics, 80 suggestions, 150 locations
 or 250 outline entries. It accepts plain-text completions at a single caret
 and skips snippets and items requiring additional edits such as imports.
+
+## Rename a symbol across files
+
+Save edits in all tabs. Put one caret on an identifier and press F2 or choose
+**Navigate → Rename Symbol**. Type a new name and press Enter. Review the
+files, line numbers and source excerpts before selecting **Apply rename**.
+The editor opens the changes in unsaved tabs. **Undo all** reverses the
+changes in tabs that have stayed open and unedited. Save each file when ready.
+
+Rename depends on the language server's project index. Check that the preview
+includes the expected references, especially during initial indexing. The
+editor accepts only replacements of the exact identifier within the server's
+root. It rejects file operations, unrelated edits and stale versions. If any
+target changes between preview and Apply, the editor cancels the whole rename.
+Limits are 128 bytes per name, 10,000 edits, 6 MiB of source and 32 open tabs
+including the targets.
 
 ## Review Git changes
 
@@ -134,5 +151,5 @@ Run `bash scripts/check-editor.sh` for the ordinary workspace suite. Use
 `bash scripts/check-ide.sh` to include the live integration tests with the
 tools above, Git, a C compiler at `/usr/bin/cc` and permission to debug a
 child process. The tests use disposable repositories and source fixtures.
-They exercise both servers, stage and unstage changes, stop in a second C
+They exercise completion and rename, stage and unstage changes, stop in a second C
 source file, inspect the caller and a watched argument, step, pause and exit.
