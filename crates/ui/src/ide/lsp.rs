@@ -460,6 +460,11 @@ impl Client {
                         });
                 }
                 Feature::Rename => {
+                    if result.is_null() {
+                        self.naming = None;
+                        self.info = "No rename available here. If the project is indexing, try again when it finishes.".into();
+                        return Ok(None);
+                    }
                     if let Some((before, after)) = self.naming.take() {
                         self.rename = Some(Rename {
                             root: self.root.clone(),
@@ -1275,15 +1280,20 @@ mod tests {
         client
             .sync(&path, SyntaxLanguage::Rust, buffer(good))
             .unwrap();
-        client.naming = Some(("answer".into(), "solution".into()));
-        client
-            .ask(Feature::Rename, good.find("answer").unwrap())
-            .unwrap();
-        until(&mut client, |c| c.request.is_none());
-        let rename = client
-            .rename
-            .take()
-            .unwrap_or_else(|| panic!("{}", client.info));
+        // Local completions can be available before the Cargo workspace
+        // has finished loading, when rename still returns a null result.
+        let rename = loop {
+            client.naming = Some(("answer".into(), "solution".into()));
+            client
+                .ask(Feature::Rename, good.find("answer").unwrap())
+                .unwrap();
+            until(&mut client, |c| c.request.is_none());
+            if let Some(rename) = client.rename.take() {
+                break rename;
+            }
+            assert!(start.elapsed() < Duration::from_secs(40), "{}", client.info);
+            std::thread::sleep(Duration::from_millis(200));
+        };
         let plans = rename
             .plans()
             .unwrap_or_else(|e| panic!("{e} {}", rename.edit));
