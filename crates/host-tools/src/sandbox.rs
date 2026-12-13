@@ -98,7 +98,10 @@ fn platform(program: &Path, project: &Path) -> Result<Command, String> {
             r#"
         (version 1)
         (deny default)
+        (import "system.sb")
+        (deny network*)
         (allow process-exec process-fork sysctl-read)
+        (allow signal (target self))
         (allow file-read* file-map-executable
             (literal (param "TOOL"))
             (subpath (param "PROJECT"))
