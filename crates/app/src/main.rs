@@ -7,8 +7,8 @@ use ale_ui::{
     DocumentOutline, Find, FindNext, FindPrevious, FindWorkspace, FocusEditor, FocusTerminal,
     FormatDocument, GoToLine, InspectBinary, NewDocument, NextDocument, Open, OpenFolder, OpenMenu,
     QuickOpen, Quit, RenameSymbol, Save, SaveAs, ShowAssembly, ShowBytes, ShowEditor, ShowOverview,
-    StepInto, StepOut, StepOver, SymbolDefinition, SymbolHover, SymbolReferences, ToggleBreakpoint,
-    TogglePanels,
+    SignatureHelp, StepInto, StepOut, StepOver, SymbolDefinition, SymbolHover,
+    SymbolImplementation, SymbolReferences, ToggleBreakpoint, TogglePanels,
 };
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
@@ -87,6 +87,8 @@ fn main() {
             KeyBinding::new(&format!("{modifier}-space"), CompleteWord, None),
             KeyBinding::new(&format!("{modifier}-alt-o"), DocumentOutline, None),
             KeyBinding::new("f2", RenameSymbol, None),
+            KeyBinding::new(&format!("{modifier}-shift-space"), SignatureHelp, None),
+            KeyBinding::new(&format!("{modifier}-f12"), SymbolImplementation, None),
             KeyBinding::new("f12", SymbolDefinition, None),
             KeyBinding::new("shift-f12", SymbolReferences, None),
             KeyBinding::new(&format!("{modifier}-shift-h"), SymbolHover, None),

@@ -65,12 +65,15 @@ indexes the project in the background and may write an index cache.
    in the bottom panel or **Navigate → Start Language Server** in the menu.
    Check the folder in the confirmation dialog. Servers may run project build
    scripts or macros. Opening a folder alone never starts a language server.
-2. Type at least two identifier characters and pause briefly, or press
-   Ctrl+Space. Use ↑/↓ and Tab or Enter to accept. Escape dismisses suggestions.
+2. Type two identifier characters or a member access operator such as `.`,
+   `->` or `::` and pause briefly. Ctrl+Space also requests suggestions.
+   Use ↑/↓ and Tab or Enter to accept. Escape dismisses suggestions.
    When the server is unavailable, Ctrl+Space offers words in the active buffer.
 3. Click a diagnostic to select the affected range. Red underlines mark reported
    ranges. Ctrl+Shift+H shows hover information. F12 requests definitions,
-   Shift+F12 requests references and Ctrl+Alt+O lists document symbols.
+   Ctrl+F12 finds implementations, Shift+F12 requests references and Ctrl+Alt+O
+   lists document symbols. Inside a call, press Ctrl+Shift+Space for the
+   signature, active parameter and its documentation when available.
    Click a location to open it. The editor converts UTF-16 columns, including
    positions after emoji, to its own character offsets.
 4. Use **Restart** to change server language or recover a failed connection.

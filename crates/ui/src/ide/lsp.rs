@@ -18,6 +18,8 @@ const MAX_SOURCE: usize = 1024 * 1024;
 pub(crate) enum Feature {
     Complete,
     Hover,
+    Signature,
+    Implementation,
     Definition,
     References,
     Outline,
@@ -28,6 +30,8 @@ impl Feature {
         match self {
             Self::Complete => ("completion", "completionProvider"),
             Self::Hover => ("hover", "hoverProvider"),
+            Self::Signature => ("signatureHelp", "signatureHelpProvider"),
+            Self::Implementation => ("implementation", "implementationProvider"),
             Self::Definition => ("definition", "definitionProvider"),
             Self::Rename => ("rename", "renameProvider"),
             Self::Outline => ("documentSymbol", "documentSymbolProvider"),
@@ -141,6 +145,70 @@ fn outline(symbols: &Value, doc: &Url, depth: usize, results: &mut Vec<Location>
     }
 }
 
+/// Trigger on member and namespace access without allocating a long prefix
+/// on every edit. Avoid numeric literals and range expressions.
+fn suggest_after(snapshot: &TextSnapshot, caret: usize) -> bool {
+    let prev = |n| caret.checked_sub(n).and_then(|pos| snapshot.char_at(pos));
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    match (prev(2), prev(1)) {
+        (Some('-'), Some('>')) | (Some(':'), Some(':')) => true,
+        (Some(c), Some('.')) => !c.is_ascii_digit() && (ident(c) || matches!(c, ')' | ']' | '?')),
+        (Some(a), Some(b)) => ident(a) && ident(b),
+        _ => false,
+    }
+}
+
+fn signature_help(result: &Value) -> Option<String> {
+    let items = result["signatures"].as_array()?;
+    let index = result["activeSignature"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n < items.len())
+        .unwrap_or(0);
+    let signature = items.get(index)?;
+    let label = signature["label"].as_str()?;
+    if label.len() > 8192 {
+        return None;
+    }
+    let mut text = if items.len() == 1 {
+        label.to_owned()
+    } else {
+        format!("{} of {}  ·  {label}", index + 1, items.len())
+    };
+    let active = signature["activeParameter"]
+        .as_u64()
+        .or_else(|| result["activeParameter"].as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    if let Some(param) = signature["parameters"]
+        .as_array()
+        .and_then(|params| params.get(active))
+    {
+        let name = &param["label"];
+        // Parameter labels can be text or a pair of UTF-16 offsets within
+        // the signature string. Never split a surrogate pair.
+        let part = name.as_str().map(str::to_owned).or_else(|| {
+            let start = usize::try_from(name[0].as_u64()?).ok()?;
+            let end = usize::try_from(name[1].as_u64()?).ok()?;
+            let units = label.encode_utf16().collect::<Vec<_>>();
+            String::from_utf16(units.get(start..end)?).ok()
+        });
+        if let Some(part) = part {
+            text.push_str(&format!(
+                "\nArgument {}  ·  {}",
+                active + 1,
+                part.chars().take(512).collect::<String>()
+            ));
+        }
+        let docs = &param["documentation"];
+        if let Some(note) = docs.as_str().or_else(|| docs["value"].as_str()) {
+            text.push('\n');
+            text.extend(note.chars().take(1024));
+        }
+    }
+    Some(text)
+}
+
 fn prefix(text: &str, caret: usize) -> (usize, String) {
     let bytes = text
         .char_indices()
@@ -252,7 +320,7 @@ impl Client {
         let peer = Peer::start(program, args, &root);
         peer.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
             "processId":std::process::id(),"rootUri":uri.as_str(),"workspaceFolders":[{"uri":uri.as_str(),"name":"workspace"}],
-            "capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"publishDiagnostics":{"versionSupport":true},"completion":{"completionItem":{"snippetSupport":false}}}}
+            "capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"signatureHelp":{"signatureInformation":{"parameterInformation":{"labelOffsetSupport":true},"activeParameterSupport":true}},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"publishDiagnostics":{"versionSupport":true},"completion":{"completionItem":{"snippetSupport":false}}}}
         }}))?;
         Ok(Self {
             peer,
@@ -445,6 +513,10 @@ impl Client {
                     };
                     return Ok(Some((caret, rows)));
                 }
+                Feature::Signature => {
+                    self.info = signature_help(result)
+                        .unwrap_or_else(|| "No signature at this location.".into());
+                }
                 Feature::Hover => {
                     let content = &result["contents"];
                     self.info = content
@@ -483,7 +555,7 @@ impl Client {
                     outline(result, &doc.uri, 0, &mut self.results);
                     self.info = format!("{} document symbols (up to 250)", self.results.len());
                 }
-                Feature::References | Feature::Definition => {
+                Feature::References | Feature::Definition | Feature::Implementation => {
                     self.results = result
                         .as_array()
                         .map(Vec::as_slice)
@@ -491,8 +563,10 @@ impl Client {
                         .iter()
                         .take(150)
                         .filter_map(|l| {
-                            let path = Url::parse(l["uri"].as_str()?).ok()?.to_file_path().ok()?;
-                            let pos = &l["range"]["start"];
+                            let uri = l.get("uri").unwrap_or(&l["targetUri"]);
+                            let path = Url::parse(uri.as_str()?).ok()?.to_file_path().ok()?;
+                            let pos =
+                                &l.get("range").unwrap_or(&l["targetSelectionRange"])["start"];
                             let line = usize::try_from(pos["line"].as_u64()?)
                                 .ok()?
                                 .checked_add(1)?;
@@ -577,7 +651,7 @@ impl Language {
         self.pending_auto = if editing
             && view.cursor_count() == 1
             && view.selection().range().is_empty()
-            && snapshot.identifier_prefix(stamp.caret).1.chars().count() >= 2
+            && suggest_after(&snapshot, stamp.caret)
         {
             Some((Instant::now(), stamp))
         } else {
@@ -953,6 +1027,8 @@ impl AppShell {
         let state = &self.ide.language;
         let active = state.client.is_some();
         let mut toolbar = bar()
+            .id("language-toolbar")
+            .overflow_x_scroll()
             .child(
                 button("lsp-start", if active { "Restart" } else { "Start server" })
                     .on_click(cx.listener(|s, _, w, cx| s.start_language(w, cx))),
@@ -968,7 +1044,9 @@ impl AppShell {
         for (action, label) in [
             (Feature::Complete, "Complete"),
             (Feature::Hover, "Hover"),
+            (Feature::Signature, "Signature"),
             (Feature::Definition, "Definition"),
+            (Feature::Implementation, "Implementation"),
             (Feature::References, "References"),
             (Feature::Outline, "Outline"),
         ] {
@@ -1298,5 +1376,92 @@ mod tests {
             .plans()
             .unwrap_or_else(|e| panic!("{e} {}", rename.edit));
         assert_eq!(plans[0].0.after, good.replace("answer", "solution"));
+    }
+
+    #[test]
+    fn completion_triggers_distinguish_members_from_ranges_and_numbers() {
+        for text in ["ptr->", "value.", "std::", "map[0].", "αβ", "foo()."] {
+            assert!(suggest_after(&buffer(text), text.chars().count()), "{text}");
+        }
+        for text in ["", "a", "1.", "a..", ":", "-> ", "x >"] {
+            assert!(
+                !suggest_after(&buffer(text), text.chars().count()),
+                "{text}"
+            );
+        }
+    }
+    #[test]
+    fn signatures_support_utf16_offsets_and_active_overload() {
+        let mut result = json!({"activeSignature":1,"activeParameter":0,"signatures":[
+            {"label":"overload()"},
+            {"label":"f(😀, λ)","activeParameter":1,"parameters":[{"label":[2,4]},
+                {"label":[6,7],"documentation":{"value":"Scale"}}]}]});
+        assert_eq!(
+            signature_help(&result).unwrap(),
+            "2 of 2  ·  f(😀, λ)\nArgument 2  ·  λ\nScale"
+        );
+        result["signatures"][1]["activeParameter"] = json!(0);
+        assert!(signature_help(&result).unwrap().ends_with("😀"));
+        result["signatures"][1]["parameters"][0]["label"] = json!([2, 3]);
+        assert_eq!(signature_help(&result).unwrap(), "2 of 2  ·  f(😀, λ)");
+        assert!(signature_help(&Value::Null).is_none());
+    }
+    #[test]
+    #[ignore = "requires clangd"]
+    fn clangd_provides_member_completion_and_active_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("call.c");
+        let text = "struct Point { int height; };\nint scale(int x, int factor);\nint main(void) { struct Point point; return scale(point.height, 3); }\n";
+        std::fs::write(&path, text).unwrap();
+        let mut client = Client::start(dir.path().into(), false).unwrap();
+        until(&mut client, |c| c.capabilities.is_some());
+        client.sync(&path, SyntaxLanguage::C, buffer(text)).unwrap();
+        client
+            .ask(Feature::Signature, text.find("3)").unwrap())
+            .unwrap();
+        until(&mut client, |c| c.request.is_none());
+        assert!(
+            client.info.contains("Argument 2") && client.info.contains("factor"),
+            "{}",
+            client.info
+        );
+        let partial = text.replace("point.height", "point.");
+        client
+            .sync(&path, SyntaxLanguage::C, buffer(&partial))
+            .unwrap();
+        client
+            .ask(Feature::Complete, partial.find("point.").unwrap() + 6)
+            .unwrap();
+        let choices = until(&mut client, |c| c.request.is_none());
+        assert!(
+            choices.iter().any(|item| item.text == "height"),
+            "{choices:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires clangd"]
+    fn clangd_finds_cpp_method_implementation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("interface.cpp");
+        let code = "struct Shape { virtual int area() = 0; };\nstruct Square : Shape { int area() override {return 4;} };\n";
+        std::fs::write(&path, code).unwrap();
+        let mut client = Client::start(dir.path().into(), false).unwrap();
+        until(&mut client, |c| c.capabilities.is_some());
+        client
+            .sync(&path, SyntaxLanguage::Cpp, buffer(code))
+            .unwrap();
+        client
+            .ask(Feature::Implementation, code.find("area").unwrap())
+            .unwrap();
+        until(&mut client, |c| c.request.is_none());
+        assert!(
+            client
+                .results
+                .iter()
+                .any(|loc| loc.line == 2 && loc.path == path),
+            "{}",
+            client.info
+        );
     }
 }

@@ -77,6 +77,8 @@ actions!(
         RenameSymbol,
         DocumentOutline,
         SymbolDefinition,
+        SymbolImplementation,
+        SignatureHelp,
         SymbolReferences,
         SymbolHover,
         FindWorkspace,
@@ -1016,6 +1018,12 @@ impl Render for AppShell {
             )
             .on_action(cx.listener(|s, _: &DocumentOutline, w, cx| {
                 s.language_request(ide::Feature::Outline, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SignatureHelp, w, cx| {
+                s.language_request(ide::Feature::Signature, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SymbolImplementation, w, cx| {
+                s.language_request(ide::Feature::Implementation, w, cx)
             }))
             .on_action(cx.listener(|s, _: &SymbolDefinition, w, cx| {
                 s.language_request(ide::Feature::Definition, w, cx)

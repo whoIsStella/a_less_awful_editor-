@@ -165,6 +165,11 @@ impl TextSnapshot {
     pub fn end_offset(&self) -> usize {
         self.text.len_chars()
     }
+    /// Read one character at a Unicode scalar offset without flattening the rope.
+    pub fn char_at(&self, offset: usize) -> Option<char> {
+        self.text.get_char(offset)
+    }
+
     pub fn identifier_prefix(&self, caret: usize) -> (usize, String) {
         let caret = caret.min(self.text.len_chars());
         let mut chars = self.text.chars_at(caret);

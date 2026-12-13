@@ -150,7 +150,17 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
                 "Ctrl+Alt+O",
                 Symbol(ide::Feature::Outline),
             ),
+            (
+                "Signature Help",
+                "Ctrl+Shift+Space",
+                Symbol(ide::Feature::Signature),
+            ),
             ("Go to Definition", "F12", Symbol(ide::Feature::Definition)),
+            (
+                "Go to Implementation",
+                "Ctrl+F12",
+                Symbol(ide::Feature::Implementation),
+            ),
             (
                 "Find References",
                 "Shift+F12",

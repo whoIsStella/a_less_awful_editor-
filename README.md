@@ -80,6 +80,7 @@ Inspection and byte patching work without it.
 | --- | --- |
 | Select next occurrence / add caret | Ctrl+D / Alt-click |
 | Complete / hover | Ctrl+Space / Ctrl+Shift+H |
+| Signature help / implementations | Ctrl+Shift+Space / Ctrl+F12 |
 | Preview symbol rename | F2 |
 | Definition / references / outline | F12 / Shift+F12 / Ctrl+Alt+O |
 | Review staged and working changes | View → Git Changes |
