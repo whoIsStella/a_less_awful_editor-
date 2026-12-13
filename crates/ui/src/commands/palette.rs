@@ -97,7 +97,12 @@ impl AppShell {
             return entries;
         }
         let q = query.trim().to_lowercase();
-        let mut first = Vec::new();
+        // Snippet titles are supplied by packages. Keep the user's built-in
+        // prefix matches first, including exact command names like Save.
+        let mut at = entries
+            .iter()
+            .take_while(|e| e.label.to_lowercase().starts_with(&q))
+            .count();
         for (package, item, snippet) in self.extensions.registry.snippets(self.snippet_scope()) {
             let name = &self.extensions.registry.packages[package].name;
             let label = format!("{}  ·  {name}", snippet.title);
@@ -112,13 +117,13 @@ impl AppShell {
                 command: Command::Snippet(self.extensions.generation, package, item),
             };
             if !q.is_empty() && snippet.title.to_lowercase().starts_with(&q) {
-                first.push(entry);
+                entries.insert(at, entry);
+                at += 1;
             } else {
                 entries.push(entry);
             }
         }
-        first.extend(entries);
-        first
+        entries
     }
 
     pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -267,6 +272,43 @@ mod tests {
         );
         assert_eq!(matches("dplblw", true)[0].label, "Duplicate Lines Below");
         assert!(matches("duplicate", false).is_empty());
+    }
+
+    #[gpui::test]
+    fn builtin_prefixes_take_priority_and_snippets_edit_all_matches(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("test.json"),
+            r#"{
+            "schema":1,"id":"test","name":"Test",
+            "snippets":[{"title":"Save","scope":"*","body":"save($0)"}]
+        }"#,
+        )
+        .unwrap();
+        let (shell, cx) = cx.add_window_view(AppShell::new);
+        cx.update(|_, cx| {
+            shell.update(cx, |s, _| {
+                s.extensions.registry =
+                    ale_languages::extensions::Registry::load(dir.path()).unwrap();
+                s.extensions.registry.toggle(0);
+                let matches = s.palette_entries("save", true);
+                assert_eq!(matches[0].label, "Save");
+                assert!(matches.iter().any(|e| e.category == "Snippet"));
+            })
+        });
+        cx.simulate_input("cat cat");
+        cx.simulate_keystrokes("ctrl-home ctrl-d ctrl-d");
+        cx.dispatch_action(CommandPalette);
+        cx.simulate_input("snippet save");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("犬");
+        cx.update(|_, cx| assert_eq!(shell.read(cx).editor.read(cx).text(), "save(犬) save(犬)"));
+        cx.simulate_keystrokes("ctrl-z ctrl-z");
+        cx.update(|_, cx| {
+            let view = shell.read(cx).editor.read(cx);
+            assert_eq!(view.text(), "cat cat");
+            assert_eq!(view.cursor_count(), 2);
+        });
     }
 
     #[gpui::test]

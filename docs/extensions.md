@@ -31,8 +31,10 @@ is a working manifest. Use a unique lowercase `id`, a display `name` and
   all text buffers. Each body may use `${selection}` and `$0` once each.
   These insert selected text and place the final caret. Use `\n` for a
   newline. The host preserves the document's line ending and adds up to
-  128 leading spaces or tabs from the current line. Use one selection in
-  files up to 1 MiB.
+  128 leading spaces or tabs from each insertion line. A snippet expands
+  independently at every selection. Undo restores all original selections
+  together. Input documents are limited to 1 MiB and the combined expansion
+  to 16 MiB. Prefix a palette search with `snippet` to narrow the results.
 - To connect a custom stdio language server, replace `"server": null` on
   the language with a server object such as the following, using a trusted
   local executable and arguments suited to that tool.

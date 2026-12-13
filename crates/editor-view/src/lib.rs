@@ -84,19 +84,20 @@ impl EditorView {
             .unwrap_or_default()
     }
 
-    pub fn snippet_context(&self) -> (String, &'static str, String) {
-        let start = self.buffer.selection().range().start;
-        let line = self.buffer.position(start).line;
-        let offset = self.buffer.line_start(line);
-        let prefix = self
+    pub fn insert_snippet(
+        &mut self,
+        snippet: &ale_languages::extensions::Snippet,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.finish_composition();
+        if !self
             .buffer
-            .text_in_range(offset..start.min(offset + 128))
-            .unwrap_or_default();
-        let indent = prefix
-            .chars()
-            .take_while(|c| matches!(c, ' ' | '\t'))
-            .collect();
-        (self.buffer.selected_text(), self.buffer.newline(), indent)
+            .expand_selections(|s, nl, indent| snippet.expand(s, nl, indent))
+        {
+            return false;
+        }
+        self.changed(cx);
+        true
     }
 
     pub fn selected_identifier(&self) -> Option<String> {

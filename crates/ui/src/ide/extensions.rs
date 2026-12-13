@@ -58,21 +58,14 @@ impl AppShell {
         else {
             return;
         };
-        let editor = self.editor.read(cx);
-        if editor.cursor_count() != 1 || editor.len_bytes() > 1024 * 1024 {
-            self.status =
-                "Use a single selection in a document up to 1 MiB to insert a snippet.".into();
-            cx.notify();
-            return;
+        if self.editor.read(cx).len_bytes() > 1024 * 1024 {
+            self.status = "Snippets are available for documents up to 1 MiB.".into();
+        } else if !self
+            .editor
+            .update(cx, |editor, cx| editor.insert_snippet(snippet, cx))
+        {
+            self.status = "Snippet expansion exceeds 16 MiB. Use fewer cursors.".into();
         }
-        let range = editor.selection().range();
-        let (selection, newline, indent) = editor.snippet_context();
-        let (replacement, caret) = snippet.expand(&selection, newline, &indent);
-        let position = range.start + caret;
-        self.editor.update(cx, |editor, cx| {
-            editor.replace_range(range, &replacement, cx);
-            editor.select_range(position..position, cx);
-        });
         self.focus_active(window, cx);
         cx.notify();
     }

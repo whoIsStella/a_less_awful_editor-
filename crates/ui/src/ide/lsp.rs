@@ -1586,6 +1586,46 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "requires vscode-json-language-server"]
+    fn manifest_server_receives_unsaved_documents() {
+        let root = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let (exe, args) = Server::Json.resolve().unwrap();
+        let manifest = json!({
+            "schema": 1, "id":"lesson", "name":"Lessons",
+            "languages":[{"id":"lessondata", "extensions":["lessondata"], "grammar":"json",
+                "server":{"executable":exe,"args":args}}]
+        });
+        std::fs::write(files.path().join("test.json"), manifest.to_string()).unwrap();
+        let mut registry = ale_languages::extensions::Registry::load(files.path()).unwrap();
+        assert!(registry.language("lessondata").is_none());
+        registry.toggle(0);
+        let profile = registry.language("lessondata").unwrap();
+        let server = Server::Extension {
+            id: profile.id.clone(),
+            tool: profile.server.clone().unwrap(),
+        };
+        let path = root.path().join("config.lessondata");
+        let lang = SyntaxLanguage::from_id(&profile.grammar).unwrap();
+        let mut client = Client::start(root.path().into(), server).unwrap();
+        until(&mut client, |c| c.capabilities.is_some());
+        client.sync(&path, lang, buffer("{}")).unwrap();
+        client
+            .sync(&path, lang, buffer(r#"{"unsaved":true}"#))
+            .unwrap();
+        client.ask(Feature::Outline, 0).unwrap();
+        until(&mut client, |c| c.request.is_none());
+        assert!(
+            client
+                .results
+                .iter()
+                .any(|r| r.label.contains("unsaved") && r.path == path)
+        );
+        client.close().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
     #[ignore = "requires pyright, typescript-language-server, TypeScript, gopls and vscode-json-language-server"]
     fn additional_servers_follow_unsaved_edits() {
         use SyntaxLanguage::*;

@@ -286,18 +286,40 @@ impl EditorBuffer {
         }
         let before = self.snapshot();
         self.install(edits);
-        self.apply_multiple_with(before, |_, _, _| String::new());
+        self.apply_multiple_with(before, |_, _, _| (String::new(), None));
     }
 
     pub(super) fn apply_multiple(&mut self, replace: impl Fn(&Self, Selection, usize) -> String) {
-        self.apply_multiple_with(self.snapshot(), replace);
+        self.apply_multiple_with(self.snapshot(), |b, s, i| (replace(b, s, i), None));
+    }
+
+    /// Expand a template once per selection from the original document. The
+    /// callback receives selected text, newline and up to 128 indent characters.
+    /// Its caret is a scalar offset in that replacement. Validation is atomic.
+    pub fn expand_selections(
+        &mut self,
+        expand: impl Fn(&str, &str, &str) -> (String, usize),
+    ) -> bool {
+        self.apply_multiple_with(self.snapshot(), |b, s, _| {
+            let r = s.range();
+            let start = b.line_start(b.position(r.start).line);
+            let indent: String = b
+                .text
+                .slice(start..r.start)
+                .chars()
+                .take(128)
+                .take_while(|c| matches!(c, ' ' | '\t'))
+                .collect();
+            let (text, caret) = expand(&b.text.slice(r).to_string(), b.newline(), &indent);
+            (text, Some(caret))
+        })
     }
 
     fn apply_multiple_with(
         &mut self,
         before: super::Snapshot,
-        replace: impl Fn(&Self, Selection, usize) -> String,
-    ) {
+        replace: impl Fn(&Self, Selection, usize) -> (String, Option<usize>),
+    ) -> bool {
         let mut selections = self.selections().collect::<Vec<_>>();
         selections.sort_by_key(|s| s.range().start);
         let mut total = 0;
@@ -307,13 +329,15 @@ impl EditorBuffer {
         let mut removed = 0;
         for (i, s) in selections.into_iter().enumerate() {
             let r = s.range();
-            let text = replace(self, s, i);
+            let (text, caret) = replace(self, s, i);
             total += text.len();
-            if total > MAX_INSERT_BYTES {
-                return;
+            let len = text.chars().count();
+            let caret = caret.unwrap_or(len);
+            if total > MAX_INSERT_BYTES || caret > len {
+                return false;
             }
-            added += text.chars().count();
-            let offset = r.start - removed + added;
+            let offset = r.start - removed + added + caret;
+            added += len;
             removed += r.len();
             next.push((
                 Selection {
@@ -341,6 +365,7 @@ impl EditorBuffer {
             self.next_revision += 1;
         }
         self.install(next);
+        true
     }
 }
 
@@ -356,6 +381,27 @@ mod tests {
     fn text(b: &EditorBuffer) -> String {
         b.text.to_string()
     }
+    #[test]
+    fn templates_keep_per_cursor_indent_carets_and_original_selections() {
+        let mut b = EditorBuffer::with_text("  a\r\n\tb");
+        b.set_selection(2, 3);
+        b.toggle_cursor(7);
+        assert!(!b.expand_selections(|s, _, _| (s.into(), 1)));
+        assert_eq!(text(&b), "  a\r\n\tb");
+        assert!(!b.undo());
+        assert!(b.expand_selections(|s, newline, indent| {
+            let prefix = format!("λ{s}{newline}{indent}");
+            (format!("{prefix})"), prefix.chars().count())
+        }));
+        assert_eq!(text(&b), "  λa\r\n  )\r\n\tbλ\r\n\t)");
+        b.insert("!");
+        assert_eq!(text(&b), "  λa\r\n  !)\r\n\tbλ\r\n\t!)");
+        assert!(b.undo() && b.undo());
+        assert_eq!(text(&b), "  a\r\n\tb");
+        assert_eq!(b.selection().head, 7);
+        assert_eq!(b.selections().next().unwrap().range(), 2..3);
+    }
+
     #[test]
     fn block_edits_are_applied_once_per_line_and_undo_together() {
         use crate::LineCommand::*;
