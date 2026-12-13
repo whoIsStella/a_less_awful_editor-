@@ -108,10 +108,13 @@ fn read_version(path: &Path) -> Result<Option<(DiskVersion, Metadata, File)>, St
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        // Darwin rejects combining O_NOFOLLOW with O_NOFOLLOW_ANY.
+        // The latter protects every path component, including the leaf.
         #[cfg(target_os = "macos")]
-        let flags = flags | libc::O_NOFOLLOW_ANY;
-        options.custom_flags(flags);
+        let nofollow = libc::O_NOFOLLOW_ANY;
+        #[cfg(not(target_os = "macos"))]
+        let nofollow = libc::O_NOFOLLOW;
+        options.custom_flags(nofollow | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {

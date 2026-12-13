@@ -2,7 +2,7 @@ name: Desktop builds and portable tests
 
 on:
   push:
-    branches: [main, development, codex/production-hardening]
+    branches: [main, development]
   pull_request:
   workflow_dispatch:
 

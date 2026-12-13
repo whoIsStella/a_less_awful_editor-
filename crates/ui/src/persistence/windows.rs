@@ -326,6 +326,30 @@ pub(super) fn persist(
         || new.identity.descriptor != expected.identity.descriptor
         || new.bytes != bytes
     {
+        #[cfg(test)]
+        {
+            let before = &expected.identity.descriptor;
+            let after = &new.identity.descriptor;
+            let differences = before
+                .iter()
+                .zip(after)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            eprintln!(
+                "backup ID matches {}, backup bytes match {}, destination ID matches staged {}, destination ID matches original {}, destination bytes match {}, descriptor lengths {} -> {}, header {:08x} -> {:08x}, differing word offsets {differences:?}",
+                old.identity.key == expected.identity.key,
+                old.bytes == expected.bytes,
+                new.identity.key == staged.key,
+                new.identity.key == expected.identity.key,
+                new.bytes == bytes,
+                before.len(),
+                after.len(),
+                before[0],
+                after[0]
+            );
+        }
         return Err(retained("file identity, permissions or contents changed"));
     }
     drop(original);
