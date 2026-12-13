@@ -223,6 +223,7 @@ dependencies = [
  "tempfile",
  "url",
  "vt100",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -71,17 +71,30 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
       - name: Build application and test editor input, rendering and CLI arguments
         shell: bash
         run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
+          fi
           flags=()
           if [[ "$RUNNER_OS" == macOS ]] && ! xcrun -sdk macosx metal --version; then
             flags+=(--features gpui_platform/runtime_shaders)
           fi
           cargo build --locked -p a-less-awful-editor "${flags[@]}"
           cargo test --locked -p a-less-awful-editor -p ale-editor-view "${flags[@]}"
-          cargo test --locked -p ale-ui --lib "${flags[@]}" -- ide::extensions:: ide::peer:: commands::formatting::
+          npm install --prefix "$RUNNER_TEMP/editor-tools" --ignore-scripts --no-fund --no-audit vscode-langservers-extracted@4.10.0
+          export ALE_RUSTFMT="$(rustup which rustfmt)"
+          export ALE_NODE="$(node -p 'process.execPath')"
+          export ALE_JSON_SERVER="$(node -p 'require("node:path").join(process.env.RUNNER_TEMP,"editor-tools/node_modules/vscode-langservers-extracted/bin/vscode-json-language-server")')"
+          cargo test --locked -p ale-ui --lib -- --include-ignored ide::extensions:: ide::peer:: commands::formatting:: json_server_follows_unsaved_edits persistence::tests:: persistence::windows::tests::
       - name: Check command-line entry point
         shell: bash
         run: |
