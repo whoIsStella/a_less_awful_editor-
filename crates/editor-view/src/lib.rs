@@ -36,6 +36,7 @@ impl gpui::EventEmitter<Submit> for EditorView {}
 
 pub struct EditorView {
     buffer: EditorBuffer,
+    document_epoch: u64,
     syntax: syntax::Syntax,
     breakpoints: Vec<usize>,
     debug_line: Option<usize>,
@@ -55,6 +56,7 @@ impl EditorView {
     pub fn new(text: &str, cx: &mut Context<Self>) -> Self {
         Self {
             buffer: EditorBuffer::with_text(text),
+            document_epoch: 0,
             syntax: syntax::Syntax::default(),
             breakpoints: vec![],
             debug_line: None,
@@ -98,6 +100,10 @@ impl EditorView {
         }
         self.changed(cx);
         true
+    }
+
+    pub fn selected_text(&self) -> String {
+        self.buffer.selected_text()
     }
 
     pub fn selected_identifier(&self) -> Option<String> {
@@ -233,6 +239,11 @@ impl EditorView {
         self.buffer.is_dirty()
     }
 
+    /// Distinguish two loaded buffers that reuse the same view and revision.
+    pub fn document_epoch(&self) -> u64 {
+        self.document_epoch
+    }
+
     pub fn content_revision(&self) -> u64 {
         self.buffer.content_revision()
     }
@@ -249,6 +260,7 @@ impl EditorView {
 
     pub fn load(&mut self, buffer: EditorBuffer, cx: &mut Context<Self>) {
         self.reset_syntax();
+        self.document_epoch = self.document_epoch.wrapping_add(1);
         self.buffer = buffer;
         self.marked = None;
         self.rows.clear();

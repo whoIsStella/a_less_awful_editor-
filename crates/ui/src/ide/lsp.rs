@@ -1,6 +1,8 @@
 //! Explicitly approved language servers. Each peer owns the versions, replies
 //! and diagnostics for all matching open tabs in its approved workspace.
 mod workspace;
+#[cfg(test)]
+mod workspace_tests;
 use super::{
     peer::{Peer, executable},
     *,
@@ -42,10 +44,15 @@ impl Feature {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Source {
+    editor: gpui::EntityId,
+    epoch: u64,
+    revision: u64,
+}
 #[derive(Clone, Debug, PartialEq)]
 struct Stamp {
-    editor: gpui::EntityId,
-    revision: u64,
+    source: Source,
     caret: usize,
 }
 #[derive(Clone, Debug)]
@@ -97,7 +104,7 @@ struct Document {
     uri: Url,
     snapshot: TextSnapshot,
     version: u64,
-    source: Option<(gpui::EntityId, u64)>,
+    source: Option<Source>,
     diagnostics: Vec<(Range<usize>, String)>,
 }
 impl Document {
@@ -475,7 +482,7 @@ impl Client {
         path: &Path,
         language: SyntaxLanguage,
         snapshot: TextSnapshot,
-        source: Option<(gpui::EntityId, u64)>,
+        source: Option<Source>,
     ) -> Result<(), String> {
         if !path.starts_with(&self.root) {
             return Err("Document is outside the approved server workspace.".into());
@@ -597,7 +604,11 @@ impl Client {
                                 "{kind}  ·  {}:{}  {}",
                                 d["range"]["start"]["line"].as_u64()?.checked_add(1)?,
                                 d["range"]["start"]["character"].as_u64()?.checked_add(1)?,
-                                d["message"].as_str()?
+                                d["message"]
+                                    .as_str()?
+                                    .chars()
+                                    .take(2048)
+                                    .collect::<String>()
                             ),
                         ))
                     })
@@ -739,8 +750,11 @@ impl Drop for Client {
 fn stamp(editor: &Entity<EditorView>, cx: &Context<AppShell>) -> Stamp {
     let view = editor.read(cx);
     Stamp {
-        editor: editor.entity_id(),
-        revision: view.content_revision(),
+        source: Source {
+            editor: editor.entity_id(),
+            epoch: view.document_epoch(),
+            revision: view.content_revision(),
+        },
         caret: view.selection().head,
     }
 }
@@ -823,6 +837,10 @@ impl AppShell {
             self.ide.language.message = "Open a supported source file first.".into();
             return;
         };
+        if self.editor.read(cx).len_bytes() > MAX_SOURCE {
+            self.ide.language.message = "Open a source file up to 1 MiB to start a server.".into();
+            return;
+        }
         if !self.ide.language.can_start(&tab) {
             self.ide.language.message = format!(
                 "Up to {MAX_SERVERS} servers can run per window. Stop one to start another."
@@ -1136,7 +1154,8 @@ impl AppShell {
             .client
             .as_ref()
             .filter(|c| self.active_language_tab().is_some_and(|t| t.matches(c)));
-        let active = client.is_some();
+        let session = client.map(|c| c.started);
+        let active = session.is_some();
         let mut toolbar = bar()
             .id("language-toolbar")
             .overflow_x_scroll()
@@ -1146,9 +1165,11 @@ impl AppShell {
             )
             .when(active, |b| {
                 b.child(
-                    button("lsp-stop", "Stop").on_click(cx.listener(|s, _, _, cx| {
-                        s.ide.language.stop("Server stopped.".into());
-                        cx.notify();
+                    button("lsp-stop", "Stop").on_click(cx.listener(move |s, _, _, cx| {
+                        if s.ide.language.client.as_ref().map(|c| c.started) == session {
+                            s.ide.language.stop("Server stopped.".into());
+                            cx.notify();
+                        }
                     })),
                 )
             });
@@ -1206,7 +1227,10 @@ impl AppShell {
                         .whitespace_normal()
                         .child(client.program.display().to_string()),
                 )
-                .child(div().whitespace_normal().child(client.info.clone()));
+                .when(
+                    document.is_some() || client.capabilities.is_none(),
+                    |list| list.child(div().whitespace_normal().child(client.info.clone())),
+                );
             for (i, location) in client
                 .results
                 .iter()
@@ -1254,16 +1278,12 @@ impl AppShell {
                 c.root.display(),
                 c.documents.len()
             );
-            let server = c.server.clone();
-            let root = c.root.clone();
+            let started = c.started;
             list = list.child(
                 bar()
                     .child(button(("lsp-stop-idle", i), "Stop").on_click(cx.listener(
                         move |s, _, _, cx| {
-                            s.ide
-                                .language
-                                .background
-                                .retain(|c| c.root != root || c.server != server);
+                            s.ide.language.background.retain(|c| c.started != started);
                             cx.notify();
                         },
                     )))
@@ -1325,7 +1345,7 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.update(|_, cx| assert_eq!(shell.read(cx).editor.read(cx).text(), "gesture gest"));
     }
-    fn until(client: &mut Client, done: impl Fn(&Client) -> bool) -> Vec<Choice> {
+    pub(super) fn until(client: &mut Client, done: impl Fn(&Client) -> bool) -> Vec<Choice> {
         let start = Instant::now();
         while !done(client) {
             assert!(

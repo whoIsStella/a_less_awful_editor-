@@ -63,11 +63,8 @@ impl<'a> Tab<'a> {
                 _ => false,
             }
     }
-    fn source(&self, cx: &Context<AppShell>) -> (gpui::EntityId, u64) {
-        (
-            self.editor.entity_id(),
-            self.editor.read(cx).content_revision(),
-        )
+    fn source(&self, cx: &Context<AppShell>) -> Source {
+        stamp(self.editor, cx).source
     }
 }
 
@@ -88,9 +85,11 @@ impl Client {
             .cloned()
             .collect::<Vec<_>>();
         for path in stale {
-            if remaining == 0 {
+            // Reserve one send for edits to the active document so an
+            // immediate request cannot use a stale active snapshot.
+            if remaining == 1 {
                 self.catching_up = true;
-                return Ok(true);
+                break;
             }
             self.close_document(&path)?;
             remaining -= 1;
@@ -238,8 +237,9 @@ impl Language {
         if previous != doc.source {
             let view = tab.editor.read(cx);
             let stamp = stamp(tab.editor, cx);
-            self.pending_auto = if previous.is_some_and(|(id, _)| id == stamp.editor)
-                && view.cursor_count() == 1
+            self.pending_auto = if previous.is_some_and(|old| {
+                old.editor == stamp.source.editor && old.epoch == stamp.source.epoch
+            }) && view.cursor_count() == 1
                 && view.selection().range().is_empty()
                 && suggest_after(&doc.snapshot, stamp.caret)
             {

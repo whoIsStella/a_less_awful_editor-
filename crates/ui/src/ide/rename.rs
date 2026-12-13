@@ -153,6 +153,33 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn checks_each_open_tabs_own_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("main.c");
+        let b = dir.path().join("api.h");
+        let change = |path: &Path, version: u64| {
+            json!({
+                "textDocument": {"uri":Url::from_file_path(path).unwrap().as_str(),"version":version},
+                "edits":[{"newText":"after"}]
+            })
+        };
+        let mut rename = Rename {
+            root: dir.path().into(),
+            source: a.clone(),
+            source_start: 0,
+            versions: BTreeMap::from([(a.clone(), 1), (b.clone(), 2)]),
+            before: "before".into(),
+            after: "after".into(),
+            edit: json!({"documentChanges":[change(&a,1),change(&b,2)]}),
+        };
+        assert_eq!(rename.changes().unwrap().len(), 2);
+        rename.edit["documentChanges"][1] = change(&b, 1);
+        assert!(rename.changes().is_err());
+        rename.versions.remove(&b);
+        assert!(rename.changes().is_err());
+    }
+
+    #[test]
     fn only_the_requested_identifier_changes() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("main.c");
