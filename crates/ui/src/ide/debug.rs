@@ -6,13 +6,15 @@ use super::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DebugAction {
     Launch,
+    Arguments,
+    StopOnEntry,
     Toggle,
     Pause,
     Over,
@@ -21,8 +23,42 @@ pub(crate) enum DebugAction {
     Stop,
     Watch,
 }
+/// Snapshot the reviewed launch options before showing the confirmation.
+/// Arguments are DAP strings. They are never evaluated by a shell.
+#[derive(Default, Clone)]
+struct LaunchOptions {
+    args: Vec<String>,
+    stop_on_entry: bool,
+}
+impl LaunchOptions {
+    fn parse(&mut self, input: &str) -> Result<(), String> {
+        if input.len() > 4096 || input.chars().any(char::is_control) {
+            return Err("Use a single line of arguments up to 4096 bytes.".into());
+        }
+        let args = shell_words::split(input).map_err(|_| "Close quotes in program arguments.")?;
+        if args.len() > 128 {
+            return Err("Use at most 128 program arguments.".into());
+        }
+        self.args = args;
+        Ok(())
+    }
+    fn describe(&self) -> String {
+        let args = if self.args.is_empty() {
+            "No program arguments".into()
+        } else {
+            format!("Arguments  {}", shell_words::join(&self.args))
+        };
+        if self.stop_on_entry {
+            format!("{args} · Stop on entry")
+        } else {
+            args
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Debugger {
+    options: LaunchOptions,
     points: BTreeMap<PathBuf, BTreeMap<usize, String>>,
     watches: Vec<String>,
     session: Option<Session>,
@@ -45,10 +81,12 @@ enum Phase {
 struct Session {
     peer: Peer,
     program: PathBuf,
+    options: LaunchOptions,
     next: u64,
     pending: HashMap<u64, Pending>,
     phase: Phase,
     configured: bool,
+    configuring: Option<VecDeque<PathBuf>>,
     epoch: u64,
     thread: i64,
     frames: Vec<Frame>,
@@ -62,17 +100,19 @@ struct Pending {
     sent: Instant,
 }
 impl Session {
-    fn start(program: PathBuf) -> Result<Self, String> {
+    fn start(program: PathBuf, options: LaunchOptions) -> Result<Self, String> {
         let adapter = executable("ALE_LLDB_DAP", "lldb-dap")?;
         let parent = program.parent().ok_or("Missing program folder")?;
         let peer = Peer::start(adapter, vec![], parent);
         let mut session = Self {
             peer,
             program,
+            options,
             next: 1,
             pending: HashMap::new(),
             phase: Phase::Starting,
             configured: false,
+            configuring: None,
             epoch: 0,
             thread: 0,
             frames: vec![],
@@ -101,6 +141,37 @@ impl Session {
         );
         Ok(())
     }
+    // DAP requires the client to finish configuring breakpoints before
+    // configurationDone. Keep room in the bounded writer for other requests.
+    fn configure(
+        &mut self,
+        points: &BTreeMap<PathBuf, BTreeMap<usize, String>>,
+    ) -> Result<(), String> {
+        let Some(mut queue) = self.configuring.take() else {
+            return Ok(());
+        };
+        let mut in_flight = self
+            .pending
+            .values()
+            .filter(|p| p.method == "setBreakpoints")
+            .count();
+        while in_flight < 8 {
+            let Some(path) = queue.pop_front() else {
+                break;
+            };
+            self.set_points(&path, points.get(&path))?;
+            in_flight += 1;
+        }
+        if in_flight == 0 {
+            self.send("configurationDone", json!({}))?;
+            self.configured = true;
+            self.phase = Phase::Running;
+        } else {
+            self.configuring = Some(queue);
+        }
+        Ok(())
+    }
+
     fn set_points(
         &mut self,
         path: &PathBuf,
@@ -153,11 +224,11 @@ impl Drop for Session {
 }
 
 impl Debugger {
-    fn launch(&mut self, path: PathBuf) -> Result<(), String> {
+    fn launch(&mut self, path: PathBuf, options: LaunchOptions) -> Result<(), String> {
         if !path.is_absolute() || !path.is_file() {
             return Err("Select an existing executable.".into());
         }
-        self.session = Some(Session::start(path)?);
+        self.session = Some(Session::start(path, options)?);
         self.status = "Starting debugger…".into();
         self.output.clear();
         for group in self.points.values_mut() {
@@ -228,13 +299,13 @@ impl Debugger {
         if let Some(event) = msg["event"].as_str() {
             match event {
                 "initialized" => {
-                    session.configured = true;
-                    for (path, points) in &self.points {
-                        session.set_points(path, Some(points))?;
-                    }
-                    session.send("configurationDone", json!({}))?;
-                    session.phase = Phase::Running;
-                    self.status = "Running".into();
+                    session.configuring = Some(self.points.keys().cloned().collect());
+                    session.configure(&self.points)?;
+                    self.status = if session.configured {
+                        "Running".into()
+                    } else {
+                        "Configuring breakpoints…".into()
+                    };
                 }
                 "stopped" => {
                     session.phase = Phase::Paused;
@@ -298,6 +369,9 @@ impl Debugger {
             ) {
                 return Err(message);
             }
+            if request.method == "setBreakpoints" && session.configuring.is_some() {
+                return Err(message);
+            }
             if request.method == "evaluate" {
                 session.locals.push(message);
             } else {
@@ -311,10 +385,23 @@ impl Debugger {
         }
         match request.method {
             "initialize" => {
-                session.send("launch",json!({"program":session.program,"cwd":session.program.parent(),"args":[],"stopOnEntry":false,"disableASLR":false,
-                    "initCommands":["settings set target.disable-aslr false"]}))?;
+                session.send(
+                    "launch",
+                    json!({
+                        "program": session.program, "cwd": session.program.parent(),
+                        "args": session.options.args, "stopOnEntry": session.options.stop_on_entry,
+                        "shellExpandArguments": false, "disableASLR": false,
+                        "initCommands": ["settings set target.disable-aslr false"]
+                    }),
+                )?;
             }
             "setBreakpoints" => {
+                if session.configuring.is_some() {
+                    session.configure(&self.points)?;
+                    if session.configured {
+                        self.status = "Running".into();
+                    }
+                }
                 if let Some(path) = request.args["source"]["path"].as_str()
                     && let Some(points) = self.points.get_mut(&PathBuf::from(path))
                 {
@@ -425,10 +512,14 @@ impl Debugger {
         if group.is_empty() {
             self.points.remove(&path);
         }
-        if let Some(session) = &mut self.session
-            && session.configured
-        {
-            session.set_points(&path, self.points.get(&path))?;
+        if let Some(session) = &mut self.session {
+            if session.configured {
+                session.set_points(&path, self.points.get(&path))?;
+            } else if let Some(queue) = &mut session.configuring
+                && !queue.contains(&path)
+            {
+                queue.push_back(path);
+            }
         }
         Ok(())
     }
@@ -486,6 +577,22 @@ impl AppShell {
             .map(|f| f.line - 1);
         (points, line)
     }
+    pub(crate) fn debug_arguments(&self) -> String {
+        shell_words::join(&self.ide.debugger.options.args)
+    }
+    pub(crate) fn set_debug_arguments(&mut self, input: &str) -> bool {
+        let state = &mut self.ide.debugger;
+        match state.options.parse(input) {
+            Ok(()) => {
+                state.status = "Program arguments updated for the next launch.".into();
+                true
+            }
+            Err(error) => {
+                state.status = error;
+                false
+            }
+        }
+    }
     pub(crate) fn debug_action(
         &mut self,
         action: DebugAction,
@@ -498,6 +605,19 @@ impl AppShell {
         cx.notify();
         let state = &mut self.ide.debugger;
         let result = match action {
+            Arguments => {
+                self.open_bar(commands::Bar::DebugArguments, window, cx);
+                return;
+            }
+            StopOnEntry => {
+                state.options.stop_on_entry = !state.options.stop_on_entry;
+                state.status = if state.options.stop_on_entry {
+                    "The next launch will pause at program entry.".into()
+                } else {
+                    "The next launch will run to a breakpoint or exit.".into()
+                };
+                Ok(())
+            }
             Launch if !state.active() => {
                 self.pick_program(window, cx);
                 return;
@@ -535,6 +655,7 @@ impl AppShell {
     }
 
     fn pick_program(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = self.ide.debugger.options.clone();
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -555,9 +676,10 @@ impl AppShell {
                 }
             };
             let detail = format!(
-                "{}\nThis runs local code with your permissions in the program's directory. \
+                "{}\n{}\nThis runs local code with your permissions in the program's directory. \
                 Only launch a program you trust. Unsaved edits are not compiled.",
-                path.display()
+                path.display(),
+                options.describe()
             );
             let answer = this.update_in(cx, |_, window, cx| {
                 window.prompt(
@@ -577,7 +699,7 @@ impl AppShell {
             if matches!(answer.await, Ok(1)) {
                 let _ = this.update_in(cx, |s, w, cx| {
                     if !s.ide.debugger.active() && s.explorer_tree.root == folder {
-                        match s.ide.debugger.launch(path) {
+                        match s.ide.debugger.launch(path, options) {
                             Ok(()) => s.start_polling(w, cx),
                             Err(error) => s.ide.debugger.status = error,
                         }
@@ -717,6 +839,36 @@ impl AppShell {
         }
         pane()
             .child(tools)
+            .when(!state.active(), |v| {
+                v.child(
+                    bar()
+                        .child(
+                            button("edit-args", "Arguments…").on_click(
+                                cx.listener(|s, _, w, cx| s.debug_action(Arguments, w, cx)),
+                            ),
+                        )
+                        .child(
+                            button(
+                                "entry",
+                                if state.options.stop_on_entry {
+                                    "☑ Stop on entry"
+                                } else {
+                                    "☐ Stop on entry"
+                                },
+                            )
+                            .on_click(
+                                cx.listener(|s, _, w, cx| s.debug_action(StopOnEntry, w, cx)),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(rgb(0x98a6b8))
+                                .child(self.debug_arguments()),
+                        ),
+                )
+            })
             .child(
                 div()
                     .text_color(rgb(0x9abcf5))
@@ -796,8 +948,14 @@ mod tests {
             .entry(second.clone())
             .or_default()
             .insert(2, "pending".into());
+        // Exercise the maximum number of files against the real adapter.
+        for i in 0..63 {
+            d.toggle(dir.path().join(format!("unused-{i}.c")), 1)
+                .unwrap();
+        }
+        assert!(d.toggle(dir.path().join("one-too-many.c"), 1).is_err());
         d.watches.push("n".into());
-        d.launch(program).unwrap();
+        d.launch(program, LaunchOptions::default()).unwrap();
         until(&mut d, |d| {
             d.session
                 .as_ref()
@@ -853,7 +1011,7 @@ mod tests {
         let mut d = Debugger::default();
         let missing = dir.path().join("missing.c");
         d.toggle(missing.clone(), 111).unwrap();
-        d.launch(program).unwrap();
+        d.launch(program, LaunchOptions::default()).unwrap();
         until(&mut d, |d| {
             d.session.as_ref().is_some_and(|s| {
                 s.phase == Phase::Running
@@ -893,5 +1051,104 @@ mod tests {
         });
         cx.dispatch_action(ToggleBreakpoint);
         cx.update(|_, cx| assert!(shell.read(cx).debug_markers().0.is_empty()));
+    }
+
+    #[test]
+    fn invalid_launch_arguments_preserve_previous_options() {
+        let mut options = LaunchOptions::default();
+        options.parse(r#"one "two three" '' '$HOME' "#).unwrap();
+        assert_eq!(options.args, ["one", "two three", "", "$HOME"]);
+        for bad in [
+            "'unclosed".into(),
+            "bad\0value".into(),
+            "x ".repeat(129),
+            "x".repeat(4097),
+        ] {
+            assert!(options.parse(&bad).is_err());
+            assert_eq!(options.args.len(), 4);
+        }
+        let mut again = LaunchOptions::default();
+        again.parse(&shell_words::join(&options.args)).unwrap();
+        assert_eq!(options.args, again.args);
+        options.parse("").unwrap();
+        assert!(options.args.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires lldb-dap and local child debugging"]
+    fn stop_at_entry_and_forward_literal_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("args");
+        fs::write(
+            dir.path().join("args.c"),
+            r#"#include <stdio.h>
+int main(int argc, char **argv) {
+    FILE *f = fopen("received", "w");
+    if (!f) return 1;
+    for (int i=1;i<argc;++i) fprintf(f, "<%s>\n", argv[i]);
+    return fclose(f);
+}"#,
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/cc")
+                .current_dir(dir.path())
+                .args(["-g", "-O0", "args.c", "-o", "args"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut d = Debugger::default();
+        let mut options = LaunchOptions {
+            stop_on_entry: true,
+            ..Default::default()
+        };
+        options
+            .parse(r#""two words" 'λ' '$HOME' '*.c' ''"#)
+            .unwrap();
+        d.launch(program, options).unwrap();
+        until(&mut d, |d| {
+            d.session
+                .as_ref()
+                .is_some_and(|s| s.phase == Phase::Paused && s.pending.is_empty())
+        });
+        let output = dir.path().join("received");
+        assert!(!output.exists());
+        d.control(DebugAction::Launch).unwrap();
+        until(&mut d, |d| !d.active());
+        assert_eq!(
+            fs::read_to_string(output).unwrap(),
+            "<two words>\n<λ>\n<$HOME>\n<*.c>\n<>\n"
+        );
+    }
+
+    #[gpui::test]
+    fn launch_settings_apply_without_editing_the_source(cx: &mut gpui::TestAppContext) {
+        let (shell, cx) = cx.add_window_view(AppShell::new);
+        cx.simulate_input("source");
+        cx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.debug_action(DebugAction::StopOnEntry, w, cx);
+                s.debug_action(DebugAction::Arguments, w, cx);
+            })
+        });
+        cx.simulate_input("--test 'two words'");
+        cx.simulate_keystrokes("enter");
+        cx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                assert!(s.commands.bar.is_none());
+                assert!(s.ide.debugger.options.stop_on_entry);
+                assert_eq!(s.ide.debugger.options.args, ["--test", "two words"]);
+                s.debug_action(DebugAction::Arguments, w, cx);
+            })
+        });
+        cx.simulate_input("discard");
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.editor.read(cx).text(), "source");
+            assert_eq!(s.ide.debugger.options.args, ["--test", "two words"]);
+            assert!(!s.ide.debugger.active());
+        });
     }
 }

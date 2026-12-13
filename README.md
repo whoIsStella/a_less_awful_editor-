@@ -18,8 +18,8 @@ Open a C, C++ or Rust file for incremental Tree-sitter highlighting. Use
 
 Use **Ctrl+D** or Alt-click to edit multiple locations. The **Language** panel
 connects to clangd or rust-analyzer for completion, navigation and cross-file
-rename previews. **Git** reviews and stages changes by
-file or hunk. **Debug** launches a local program through LLDB. See the
+rename previews. **Git** shows commit history and stages changes by file or
+hunk. **Debug** launches a local program through LLDB. See the
 [IDE guide](docs/ide.md) for installation, controls and safety limits.
 
 Binary inspection does not execute the input. Patches stay in memory until you

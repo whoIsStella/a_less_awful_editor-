@@ -8,6 +8,7 @@ use gpui::{FocusHandle, KeyDownEvent};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Bar {
+    DebugArguments,
     Rename,
     Find,
     Line,
@@ -223,6 +224,16 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
         ],
         7 => vec![
             (
+                "Program Arguments…",
+                "",
+                DebugTool(ide::DebugAction::Arguments),
+            ),
+            (
+                "Toggle Stop on Entry",
+                "",
+                DebugTool(ide::DebugAction::StopOnEntry),
+            ),
+            (
                 "Start / Continue",
                 "F5",
                 DebugTool(ide::DebugAction::Launch),
@@ -288,13 +299,16 @@ impl AppShell {
         }
         self.systems_active = false;
         if self.commands.bar != Some(bar) {
-            let text = if bar == Bar::Find {
-                self.commands.find_query.clone()
-            } else {
-                String::new()
+            let text = match bar {
+                Bar::Find => self.commands.find_query.clone(),
+                Bar::DebugArguments => self.debug_arguments(),
+                _ => String::new(),
             };
             self.commands.input.update(cx, |input, cx| {
-                input.load(ale_editor_core::EditorBuffer::with_text(&text), cx)
+                input.load(ale_editor_core::EditorBuffer::with_text(&text), cx);
+                if bar == Bar::DebugArguments {
+                    input.select_range(0..text.chars().count(), cx);
+                }
             });
         }
         self.commands.bar = Some(bar);
@@ -303,6 +317,13 @@ impl AppShell {
     }
     pub(super) fn run_command_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.commands.bar {
+            Some(Bar::DebugArguments) => {
+                if self.set_debug_arguments(&self.commands.input.read(cx).text()) {
+                    self.commands.bar = None;
+                    self.focus_active(window, cx);
+                }
+                cx.notify();
+            }
             Some(Bar::Rename) => {
                 self.commands.bar = None;
                 self.focus_active(window, cx);
@@ -622,6 +643,7 @@ impl AppShell {
             .border_color(rgb(0x2a313c))
             .bg(rgb(0x15191f))
             .child(match bar {
+                Bar::DebugArguments => "Arguments",
                 Bar::Rename => "New name",
                 Bar::Find => "Find",
                 Bar::Line => "Line",
@@ -633,7 +655,9 @@ impl AppShell {
                     .child(self.commands.input.clone()),
             )
             .child(div().text_size(px(11.0)).text_color(rgb(0x8590a3)).child(
-                if bar == Bar::Rename {
+                if bar == Bar::DebugArguments {
+                    "Quote values with spaces · Enter to save · Esc cancel"
+                } else if bar == Bar::Rename {
                     "Enter to preview symbol rename · Esc cancel"
                 } else if bar == Bar::Find {
                     "Enter / F3 next · Shift+F3 previous · Esc close"

@@ -135,18 +135,27 @@ Unsaved source or a stale build can make line numbers misleading.
 1. Put the caret on an executable source line and press F9. A dot marks the
    requested breakpoint. The **Debug** panel shows verification and the actual
    line returned by the adapter. Click × to remove a breakpoint.
-2. Press F5, choose the executable and confirm the launch. It runs with your
+2. In **Debug**, choose **Arguments…** to enter program arguments. Quote
+   values with spaces, for example `--input "sample data.txt" --count 4`.
+   Press Enter to keep them or clear the field and press Enter to reset.
+   **Stop on entry** pauses at the first instruction, which can be in the
+   platform loader. Press F5 to continue to your source breakpoint.
+3. Press F5, choose the executable and confirm the launch. It runs with your
    permissions in the executable's directory. No build step runs automatically.
-3. At a stop, select a frame to open its source and inspect locals. The
+4. At a stop, select a frame to open its source and inspect locals. The
    gutter arrow marks the selected frame when its source is open. Select a
    simple variable name in the editor and choose **Watch selection** to add or
    remove a watch. Click × to remove a watch. Up to 12 names are retained.
-4. F6 steps over, F11 steps into, Shift+F11 steps out, F7 pauses and F5
+5. F6 steps over, F11 steps into, Shift+F11 steps out, F7 pauses and F5
    continues. Shift+F5 stops the session. F10 remains the menu shortcut.
 
 This launch workflow uses LLDB's Debug Adapter Protocol over stdio. It supports
-a single local program without custom arguments, up to 64 source breakpoints,
-50 frames and a bounded output log. It does not attach to existing processes,
+a single local program, up to 64 source breakpoints, 50 frames and a bounded
+output log. Arguments use shell-style quoting and pass directly to LLDB with
+shell expansion disabled. The limit is 128 arguments and 4096 input bytes.
+Launch options stay in memory until the workspace changes or the window
+closes. Arguments appear in the launch prompt and may be visible to other
+processes. Keep secrets out of them. It does not attach to existing processes,
 provide interactive program input or persist debug sessions. A host policy
 that forbids debugging a child process can prevent launch.
 
@@ -158,3 +167,4 @@ tools above, Git, a C compiler at `/usr/bin/cc` and permission to debug a
 child process. The tests use disposable repositories and source fixtures.
 They exercise completion and rename, stage and unstage changes, stop in a second C
 source file, inspect the caller and a watched argument, step, pause and exit.
+A separate fixture checks stop on entry and literal argument passing.
