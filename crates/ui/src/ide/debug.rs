@@ -1,0 +1,797 @@
+//! Explicit local LLDB DAP launch. Never execute the document being inspected
+//! or select a project program implicitly.
+use super::{
+    peer::{Peer, executable},
+    *,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DebugAction {
+    Launch,
+    Toggle,
+    Pause,
+    Over,
+    Into,
+    Out,
+    Stop,
+    Watch,
+}
+#[derive(Default)]
+pub(super) struct Debugger {
+    points: BTreeMap<PathBuf, BTreeMap<usize, String>>,
+    watches: Vec<String>,
+    session: Option<Session>,
+    status: String,
+    output: String,
+}
+struct Frame {
+    id: i64,
+    label: String,
+    path: Option<PathBuf>,
+    line: usize,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Starting,
+    Running,
+    Paused,
+    Ended,
+}
+struct Session {
+    peer: Peer,
+    program: PathBuf,
+    next: u64,
+    pending: HashMap<u64, Pending>,
+    phase: Phase,
+    configured: bool,
+    epoch: u64,
+    thread: i64,
+    frames: Vec<Frame>,
+    selected: usize,
+    locals: Vec<String>,
+}
+struct Pending {
+    method: &'static str,
+    args: Value,
+    epoch: u64,
+    sent: Instant,
+}
+impl Session {
+    fn start(program: PathBuf) -> Result<Self, String> {
+        let adapter = executable("ALE_LLDB_DAP", "lldb-dap")?;
+        let parent = program.parent().ok_or("Missing program folder")?;
+        let peer = Peer::start(adapter, vec![], parent);
+        let mut session = Self {
+            peer,
+            program,
+            next: 1,
+            pending: HashMap::new(),
+            phase: Phase::Starting,
+            configured: false,
+            epoch: 0,
+            thread: 0,
+            frames: vec![],
+            selected: 0,
+            locals: vec![],
+        };
+        session.send("initialize",json!({"adapterID":"lldb","clientID":"ale","pathFormat":"path","linesStartAt1":true,"columnsStartAt1":true,"supportsRunInTerminalRequest":false}))?;
+        Ok(session)
+    }
+    fn send(&mut self, method: &'static str, args: Value) -> Result<(), String> {
+        if self.pending.len() >= 64 {
+            return Err("Debugger request queue full.".into());
+        }
+        let seq = self.next;
+        self.next += 1;
+        self.peer
+            .send(json!({"seq":seq,"type":"request","command":method,"arguments":args}))?;
+        self.pending.insert(
+            seq,
+            Pending {
+                method,
+                args,
+                epoch: self.epoch,
+                sent: Instant::now(),
+            },
+        );
+        Ok(())
+    }
+    fn set_points(
+        &mut self,
+        path: &PathBuf,
+        points: Option<&BTreeMap<usize, String>>,
+    ) -> Result<(), String> {
+        let requested = points
+            .into_iter()
+            .flat_map(|map| map.keys())
+            .map(|n| json!({"line":n}))
+            .collect::<Vec<_>>();
+        self.send(
+            "setBreakpoints",
+            json!({"source":{"path":path},"breakpoints":requested}),
+        )
+    }
+    fn select(&mut self, index: usize, watches: &[String]) -> Result<(), String> {
+        let id = self
+            .frames
+            .get(index)
+            .ok_or("Frame no longer available.")?
+            .id;
+        self.selected = index;
+        self.epoch += 1;
+        self.locals.clear();
+        self.send("scopes", json!({"frameId":id}))?;
+        for name in watches {
+            self.send(
+                "evaluate",
+                json!({"expression":name,"frameId":id,"context":"watch"}),
+            )?;
+        }
+        Ok(())
+    }
+    fn resume(&mut self, method: &'static str) -> Result<(), String> {
+        if self.phase != Phase::Paused {
+            return Err("Pause the program before stepping.".into());
+        }
+        self.send(method, json!({"threadId":self.thread}))?;
+        self.phase = Phase::Running;
+        self.epoch += 1;
+        self.frames.clear();
+        self.locals.clear();
+        Ok(())
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.send("disconnect", json!({"terminateDebuggee":true}));
+    }
+}
+
+impl Debugger {
+    fn launch(&mut self, path: PathBuf) -> Result<(), String> {
+        if !path.is_absolute() || !path.is_file() {
+            return Err("Select an existing executable.".into());
+        }
+        self.session = Some(Session::start(path)?);
+        self.status = "Starting debugger…".into();
+        self.output.clear();
+        for group in self.points.values_mut() {
+            for value in group.values_mut() {
+                *value = "pending".into();
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn active(&self) -> bool {
+        self.session.is_some()
+    }
+    pub(super) fn poll(&mut self) -> bool {
+        if self.session.is_none() {
+            return false;
+        }
+        match self.receive() {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.session = None;
+                self.status = error;
+                true
+            }
+        }
+    }
+    fn receive(&mut self) -> Result<bool, String> {
+        let mut changed = false;
+        for _ in 0..16 {
+            let Some(session) = &self.session else {
+                break;
+            };
+            if session
+                .pending
+                .values()
+                .any(|p| p.sent.elapsed() > Duration::from_secs(20))
+            {
+                return Err("Debugger request timed out. Session stopped.".into());
+            }
+            let Some(msg) = session.peer.next()? else {
+                break;
+            };
+            self.handle(msg)?;
+            changed = true;
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.phase == Phase::Ended)
+            {
+                self.session = None;
+                break;
+            }
+        }
+        Ok(changed)
+    }
+    fn handle(&mut self, msg: Value) -> Result<(), String> {
+        let session = self.session.as_mut().ok_or("Debugger disconnected.")?;
+        let body = &msg["body"];
+        if msg["type"] == "request" {
+            return Err("Unsupported debugger reverse request.".into());
+        }
+        if let Some(event) = msg["event"].as_str() {
+            match event {
+                "initialized" => {
+                    session.configured = true;
+                    for (path, points) in &self.points {
+                        session.set_points(path, Some(points))?;
+                    }
+                    session.send("configurationDone", json!({}))?;
+                    session.phase = Phase::Running;
+                    self.status = "Running".into();
+                }
+                "stopped" => {
+                    session.phase = Phase::Paused;
+                    session.epoch += 1;
+                    session.frames.clear();
+                    session.locals.clear();
+                    session.thread = body["threadId"].as_i64().unwrap_or(0);
+                    self.status = format!("Paused · {}", body["reason"].as_str().unwrap_or("stop"));
+                    session.send("stackTrace", json!({"threadId":session.thread,"levels":50}))?;
+                }
+                "continued" => {
+                    session.phase = Phase::Running;
+                    session.frames.clear();
+                    session.locals.clear();
+                    self.status = "Running".into();
+                }
+                "exited" | "terminated" => {
+                    self.status = if event == "exited" {
+                        format!("Exited with code {}", body["exitCode"])
+                    } else {
+                        "Terminated".into()
+                    };
+                    session.phase = Phase::Ended;
+                }
+                "output" => {
+                    self.output.push_str(body["output"].as_str().unwrap_or(""));
+                    if self.output.len() > 16_384 {
+                        let mut start = self.output.len() - 16_384;
+                        while !self.output.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        self.output.drain(..start);
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        let Some(request) = msg["request_seq"]
+            .as_u64()
+            .and_then(|id| session.pending.remove(&id))
+        else {
+            return Ok(());
+        };
+        if matches!(
+            request.method,
+            "stackTrace" | "scopes" | "variables" | "evaluate"
+        ) && request.epoch != session.epoch
+        {
+            return Ok(());
+        }
+        if msg["success"] != true {
+            let message = format!(
+                "{} failed: {}",
+                request.method,
+                msg["message"].as_str().unwrap_or("request rejected")
+            );
+            if matches!(
+                request.method,
+                "launch" | "initialize" | "configurationDone"
+            ) {
+                return Err(message);
+            }
+            if request.method == "evaluate" {
+                session.locals.push(message);
+            } else {
+                if matches!(request.method, "next" | "stepIn" | "stepOut" | "continue") {
+                    session.phase = Phase::Paused;
+                    session.send("stackTrace", json!({"threadId":session.thread,"levels":50}))?;
+                }
+                self.status = message;
+            }
+            return Ok(());
+        }
+        match request.method {
+            "initialize" => {
+                session.send("launch",json!({"program":session.program,"cwd":session.program.parent(),"args":[],"stopOnEntry":false,"disableASLR":false,
+                    "initCommands":["settings set target.disable-aslr false"]}))?;
+            }
+            "setBreakpoints" => {
+                if let Some(path) = request.args["source"]["path"].as_str()
+                    && let Some(points) = self.points.get_mut(&PathBuf::from(path))
+                {
+                    for (i, point) in request.args["breakpoints"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                    {
+                        let line = point["line"].as_u64().unwrap_or(0) as usize;
+                        if let Some(label) = points.get_mut(&line) {
+                            let bp = &body["breakpoints"][i];
+                            *label = if bp["verified"] == true {
+                                format!(
+                                    "verified at {}",
+                                    bp["line"].as_u64().unwrap_or(line as u64)
+                                )
+                            } else {
+                                bp["message"].as_str().unwrap_or("unverified").into()
+                            };
+                        }
+                    }
+                }
+            }
+            "threads" if session.phase == Phase::Running => {
+                let id = body["threads"][0]["id"]
+                    .as_i64()
+                    .ok_or("No thread to pause.")?;
+                session.send("pause", json!({"threadId":id}))?;
+            }
+            "stackTrace" if session.phase == Phase::Paused => {
+                session.frames = body["stackFrames"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(50)
+                    .filter_map(|frame| {
+                        let path = frame["source"]["path"].as_str().map(PathBuf::from);
+                        let line = frame["line"].as_u64().unwrap_or(1).max(1) as usize;
+                        let label = format!(
+                            "{}  {}:{line}",
+                            frame["name"].as_str().unwrap_or("?"),
+                            path.as_ref()
+                                .and_then(|p| p.file_name())
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("?")
+                        );
+                        Some(Frame {
+                            id: frame["id"].as_i64()?,
+                            path,
+                            label,
+                            line,
+                        })
+                    })
+                    .collect();
+                if !session.frames.is_empty() {
+                    session.select(0, &self.watches)?;
+                }
+            }
+            "scopes" => {
+                for scope in body["scopes"].as_array().into_iter().flatten().take(12) {
+                    if matches!(
+                        scope["presentationHint"].as_str(),
+                        Some("locals" | "arguments")
+                    ) || matches!(scope["name"].as_str(), Some("Locals" | "Arguments"))
+                    {
+                        session.send(
+                            "variables",
+                            json!({"variablesReference":scope["variablesReference"],"count":100}),
+                        )?;
+                    }
+                }
+            }
+            "variables" => {
+                for v in body["variables"].as_array().into_iter().flatten().take(100) {
+                    session.locals.push(format!(
+                        "{}  =  {}",
+                        v["name"].as_str().unwrap_or("?"),
+                        v["value"].as_str().unwrap_or("?")
+                    ));
+                }
+            }
+            "evaluate" => session.locals.push(format!(
+                "Watch  {} = {}",
+                request.args["expression"].as_str().unwrap_or("?"),
+                body["result"].as_str().unwrap_or("?")
+            )),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+impl Debugger {
+    fn toggle(&mut self, path: PathBuf, line: usize) -> Result<(), String> {
+        let count = self.points.values().map(BTreeMap::len).sum::<usize>();
+        let group = self.points.entry(path.clone()).or_default();
+        if group.remove(&line).is_none() {
+            if count >= 64 {
+                return Err("At most 64 breakpoints per window.".into());
+            }
+            group.insert(line, "pending".into());
+        }
+        if group.is_empty() {
+            self.points.remove(&path);
+        }
+        if let Some(session) = &mut self.session
+            && session.configured
+        {
+            session.set_points(&path, self.points.get(&path))?;
+        }
+        Ok(())
+    }
+    fn control(&mut self, action: DebugAction) -> Result<(), String> {
+        use DebugAction::*;
+        if action == Stop {
+            self.session = None;
+            self.status = "Stopped".into();
+            return Ok(());
+        }
+        let session = self.session.as_mut().ok_or("Launch a program first.")?;
+        if action == Pause {
+            if session.phase != Phase::Running {
+                return Err("The program is not running.".into());
+            }
+            return session.send("threads", json!({}));
+        }
+        if action == Watch {
+            if session.phase == Phase::Paused && !session.frames.is_empty() {
+                session.select(session.selected, &self.watches)?;
+            }
+            return Ok(());
+        }
+        let method = match action {
+            Launch => "continue",
+            Over => "next",
+            Into => "stepIn",
+            Out => "stepOut",
+            _ => return Ok(()),
+        };
+        session.resume(method)?;
+        self.status = "Running".into();
+        Ok(())
+    }
+}
+
+impl AppShell {
+    pub(crate) fn debug_markers(&self) -> (Vec<usize>, Option<usize>) {
+        let state = &self.ide.debugger;
+        let Some(path) = self.path.as_ref() else {
+            return Default::default();
+        };
+        let points = state
+            .points
+            .get(path)
+            .into_iter()
+            .flat_map(|g| g.keys())
+            .map(|n| n - 1)
+            .collect();
+        let line = state
+            .session
+            .as_ref()
+            .and_then(|s| s.frames.get(s.selected))
+            .filter(|f| f.path.as_ref() == Some(path))
+            .map(|f| f.line - 1);
+        (points, line)
+    }
+    pub(crate) fn debug_action(
+        &mut self,
+        action: DebugAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use DebugAction::*;
+        self.panel = Panel::Debug;
+        self.panels_visible = true;
+        cx.notify();
+        let state = &mut self.ide.debugger;
+        let result = match action {
+            Launch if !state.active() => {
+                self.pick_program(window, cx);
+                return;
+            }
+            Toggle if !self.systems_active => match self.path.as_ref() {
+                Some(path) => state.toggle(path.clone(), self.editor.read(cx).cursor().line + 1),
+                None => Err("Save the source file before setting breakpoints.".into()),
+            },
+            Watch if !self.systems_active => {
+                let name = self.editor.read(cx).selected_identifier();
+                if let Some(name) = name {
+                    if let Some(i) = state.watches.iter().position(|s| *s == name) {
+                        state.watches.remove(i);
+                    } else if state.watches.len() < 12 {
+                        state.watches.push(name);
+                    } else {
+                        state.status = "At most 12 watches.".into();
+                        return;
+                    }
+                    if state.active() {
+                        state.control(Watch)
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Err("Select a variable name in the editor first.".into())
+                }
+            }
+            Watch | Toggle => Err("Switch to a text document first.".into()),
+            other => state.control(other),
+        };
+        if let Err(error) = result {
+            state.status = error;
+        }
+    }
+
+    fn pick_program(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose program".into()),
+        });
+        cx.spawn_in(window,async move |this,cx|{
+            let path=match picker.await{
+                Ok(Ok(Some(paths))) if paths.len()==1=>paths[0].clone(),
+                Ok(Ok(None))=>return,
+                err=>{let _=this.update_in(cx,|s,_,cx|{s.ide.debugger.status=format!("Cannot select program: {err:?}");cx.notify();});return;}
+            };
+            let Ok(answer)=this.update_in(cx,|_,window,cx|window.prompt(PromptLevel::Warning,
+                "Run this program with LLDB?",Some(&format!("{}\nThis runs local code with your permissions in the program's directory. Only launch a program you trust. Unsaved edits are not compiled.",path.display())),
+                &[PromptButton::Cancel("Cancel".into()),PromptButton::Other("Launch".into())],cx)) else{return;};
+            if matches!(answer.await,Ok(1)){
+                let _=this.update_in(cx,|s,w,cx|{
+                    if !s.ide.debugger.active(){
+                        match s.ide.debugger.launch(path){
+                            Ok(())=>s.start_polling(w,cx),
+                            Err(error)=>s.ide.debugger.status=error,
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
+    }
+    pub(crate) fn debug_view(&self, cx: &mut Context<Self>) -> Div {
+        use DebugAction::*;
+        let state = &self.ide.debugger;
+        let mut tools = bar();
+        for (action, label) in [
+            (
+                Launch,
+                if state.active() {
+                    "Continue"
+                } else {
+                    "Launch…"
+                },
+            ),
+            (Pause, "Pause"),
+            (Over, "Over"),
+            (Into, "Into"),
+            (Out, "Out"),
+            (Stop, "Stop"),
+            (Toggle, "Breakpoint"),
+            (Watch, "Watch selection"),
+        ] {
+            tools = tools.child(
+                button(label, label)
+                    .on_click(cx.listener(move |s, _, w, cx| s.debug_action(action, w, cx))),
+            );
+        }
+        let mut points = div()
+            .id("breakpoints")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .child("Breakpoints · F9");
+        for (i, (path, line, label)) in state
+            .points
+            .iter()
+            .flat_map(|(p, g)| g.iter().map(move |(line, label)| (p.clone(), *line, label)))
+            .enumerate()
+        {
+            let remove = path.clone();
+            points = points.child(
+                bar()
+                    .child(button(("remove-bp", i), "×").on_click(cx.listener(
+                        move |s, _, _, cx| {
+                            if let Err(e) = s.ide.debugger.toggle(remove.clone(), line) {
+                                s.ide.debugger.status = e;
+                            }
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        button(
+                            ("breakpoint", i),
+                            format!(
+                                "{}:{line} · {label}",
+                                path.file_name().unwrap_or_default().to_string_lossy()
+                            ),
+                        )
+                        .truncate()
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.open_text_targets(vec![path.clone()], line, 1, w, cx)
+                        })),
+                    ),
+            );
+        }
+        let mut frames = div()
+            .id("debug-stack")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .child("Call stack");
+        let mut locals = div()
+            .id("debug-locals")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .child("Locals and watches");
+        for (i, name) in state.watches.iter().enumerate() {
+            locals = locals.child(button(("remove-watch", i), format!("×  {name}")).on_click(
+                cx.listener(move |s, _, _, cx| {
+                    let state = &mut s.ide.debugger;
+                    if i < state.watches.len() {
+                        state.watches.remove(i);
+                        if state.active()
+                            && let Err(e) = state.control(Watch)
+                        {
+                            state.status = e;
+                        }
+                        cx.notify();
+                    }
+                }),
+            ));
+        }
+        if let Some(session) = &state.session {
+            for (i, frame) in session.frames.iter().enumerate() {
+                let path = frame.path.clone();
+                let line = frame.line;
+                frames = frames.child(
+                    button(("frame", i), frame.label.clone())
+                        .truncate()
+                        .when(i == session.selected, |v| v.bg(rgb(0x30436a)))
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            let state = &mut s.ide.debugger;
+                            if let Some(session) = &mut state.session {
+                                if let Err(e) = session.select(i, &state.watches) {
+                                    state.status = e;
+                                }
+                                if let Some(path) = &path
+                                    && path.is_absolute()
+                                {
+                                    s.open_text_targets(vec![path.clone()], line, 1, w, cx);
+                                }
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            locals = locals.children(
+                session
+                    .locals
+                    .iter()
+                    .cloned()
+                    .map(|line| div().whitespace_normal().child(line)),
+            );
+        }
+        pane()
+            .child(tools)
+            .child(
+                div()
+                    .text_color(rgb(0x9abcf5))
+                    .child(if state.status.is_empty() {
+                        "Choose a trusted debug build to launch.".into()
+                    } else {
+                        state.status.clone()
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_2()
+                    .child(points)
+                    .child(frames)
+                    .child(locals),
+            )
+            .when(!state.output.is_empty(), |v| {
+                v.child(
+                    div()
+                        .id("debug-log")
+                        .max_h(px(65.))
+                        .overflow_y_scroll()
+                        .whitespace_normal()
+                        .child(state.output.clone()),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    fn until(d: &mut Debugger, done: impl Fn(&Debugger) -> bool) {
+        let start = Instant::now();
+        while !done(d) {
+            assert!(
+                d.active() && start.elapsed() < Duration::from_secs(15),
+                "{} {} {:?}",
+                d.status,
+                d.output,
+                d.points
+            );
+            d.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    #[test]
+    #[ignore = "requires a local lldb-dap and permission to debug a child"]
+    fn debug_two_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let second = dir.path().join("second.c");
+        let program = dir.path().join("program");
+        fs::write(
+            dir.path().join("main.c"),
+            "int twice(int);\nint main(void) { return twice(5); }\n",
+        )
+        .unwrap();
+        fs::write(
+            &second,
+            "int twice(int n) {\n int result = n * 2;\n return result;\n}\n",
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/cc")
+                .current_dir(dir.path())
+                .args(["-g", "-O0", "main.c", "second.c", "-o", "program"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut d = Debugger::default();
+        d.points
+            .entry(second.clone())
+            .or_default()
+            .insert(2, "pending".into());
+        d.watches.push("n".into());
+        d.launch(program).unwrap();
+        until(&mut d, |d| {
+            d.session
+                .as_ref()
+                .is_some_and(|s| s.locals.len() >= 2 && s.pending.is_empty())
+        });
+        let s = d.session.as_mut().unwrap();
+        assert!(s.frames[1].label.contains("main"));
+        assert!(
+            d.points[&second][&2].starts_with("verified"),
+            "{:?}",
+            d.points
+        );
+        assert!(
+            s.locals.iter().any(|x| x.contains("n  =  5")),
+            "{:?}",
+            s.locals
+        );
+        assert!(
+            s.locals.iter().any(|x| x.contains("Watch  n = 5")),
+            "{:?}",
+            s.locals
+        );
+        s.resume("next").unwrap();
+        until(&mut d, |d| {
+            d.session
+                .as_ref()
+                .and_then(|s| s.frames.first())
+                .is_some_and(|f| f.line == 3)
+        });
+        d.session.as_mut().unwrap().resume("continue").unwrap();
+        until(&mut d, |d| !d.active());
+        assert!(d.status.contains("10"), "{}", d.status);
+    }
+}

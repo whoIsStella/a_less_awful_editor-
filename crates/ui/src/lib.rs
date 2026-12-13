@@ -66,6 +66,14 @@ actions!(
         CommandPalette,
         FormatDocument,
         CompleteWord,
+        DebugLaunch,
+        ToggleBreakpoint,
+        DebugPause,
+        StepOver,
+        StepInto,
+        StepOut,
+        DebugStop,
+        WatchSelection,
         SymbolDefinition,
         SymbolReferences,
         SymbolHover,
@@ -99,6 +107,7 @@ enum Intent {
 enum Panel {
     Git,
     Language,
+    Debug,
     Terminal,
     Output,
 }
@@ -108,6 +117,7 @@ impl Panel {
         match self {
             Self::Git => "GIT",
             Self::Language => "LANGUAGE",
+            Self::Debug => "DEBUG",
             Self::Terminal => "TERMINAL",
             Self::Output => "OUTPUT",
         }
@@ -115,7 +125,7 @@ impl Panel {
 
     fn message(self) -> &'static str {
         match self {
-            Self::Git | Self::Language => "",
+            Self::Git | Self::Debug | Self::Language => "",
             Self::Terminal => "Select Terminal to start a shell.",
             Self::Output => "Open: Ctrl+O | Find: Ctrl+F | Go to line: Ctrl+G | Menus: F10",
         }
@@ -880,8 +890,11 @@ impl Render for AppShell {
             .extension()
             .and_then(|ext| ext.to_str())
             .and_then(ale_editor_view::SyntaxLanguage::from_extension);
-        self.editor
-            .update(cx, |editor, _| editor.set_syntax(language));
+        let (points, line) = self.debug_markers();
+        self.editor.update(cx, |editor, _| {
+            editor.set_syntax(language);
+            editor.debug_markers(points, line);
+        });
         let binary = self.workbench.as_ref().map(|workbench| {
             let workbench = workbench.read(cx);
             let name = workbench
@@ -920,43 +933,76 @@ impl Render for AppShell {
         } else {
             px(104.0)
         };
-        let tabs = [Panel::Terminal, Panel::Output, Panel::Git, Panel::Language]
-            .into_iter()
-            .map(|panel| {
-                let active = panel == self.panel;
-                let label = match panel {
-                    Panel::Terminal => "Terminal",
-                    Panel::Output => "Output",
-                    Panel::Git => "Git",
-                    Panel::Language => "Language",
-                };
-                div()
-                    .id(panel.label())
-                    .px_3()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(11.0))
-                    .text_color(rgb(if active { 0xd4dce7 } else { 0x8590a3 }))
-                    .border_b_1()
-                    .border_color(rgb(if active { 0x7aa2f7 } else { 0x15191f }))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.panel = panel;
-                        this.schedule_session_checkpoint(cx);
-                        if panel == Panel::Git {
-                            this.git_refresh(cx);
-                        }
-                        if panel == Panel::Terminal {
-                            this.show_terminal(window, cx);
-                        }
-                        cx.notify();
-                    }))
-            })
-            .collect::<Vec<_>>();
+        let tabs = [
+            Panel::Terminal,
+            Panel::Output,
+            Panel::Git,
+            Panel::Language,
+            Panel::Debug,
+        ]
+        .into_iter()
+        .map(|panel| {
+            let active = panel == self.panel;
+            let label = match panel {
+                Panel::Terminal => "Terminal",
+                Panel::Output => "Output",
+                Panel::Git => "Git",
+                Panel::Language => "Language",
+                Panel::Debug => "Debug",
+            };
+            div()
+                .id(panel.label())
+                .px_3()
+                .h_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(rgb(if active { 0xd4dce7 } else { 0x8590a3 }))
+                .border_b_1()
+                .border_color(rgb(if active { 0x7aa2f7 } else { 0x15191f }))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.panel = panel;
+                    this.schedule_session_checkpoint(cx);
+                    if panel == Panel::Git {
+                        this.git_refresh(cx);
+                    }
+                    if panel == Panel::Terminal {
+                        this.show_terminal(window, cx);
+                    }
+                    cx.notify();
+                }))
+        })
+        .collect::<Vec<_>>();
         div()
             .capture_key_down(cx.listener(Self::completion_key))
+            .on_action(cx.listener(|s, _: &DebugLaunch, w, cx| {
+                s.debug_action(ide::DebugAction::Launch, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &ToggleBreakpoint, w, cx| {
+                s.debug_action(ide::DebugAction::Toggle, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &DebugPause, w, cx| {
+                s.debug_action(ide::DebugAction::Pause, w, cx)
+            }))
+            .on_action(
+                cx.listener(|s, _: &StepOver, w, cx| s.debug_action(ide::DebugAction::Over, w, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &StepInto, w, cx| s.debug_action(ide::DebugAction::Into, w, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &StepOut, w, cx| s.debug_action(ide::DebugAction::Out, w, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &DebugStop, w, cx| {
+                    s.debug_action(ide::DebugAction::Stop, w, cx)
+                }),
+            )
+            .on_action(cx.listener(|s, _: &WatchSelection, w, cx| {
+                s.debug_action(ide::DebugAction::Watch, w, cx)
+            }))
             .on_action(cx.listener(|s, _: &CompleteWord, w, cx| {
                 s.language_request(ide::Feature::Complete, w, cx)
             }))
@@ -1208,6 +1254,9 @@ impl Render for AppShell {
                                     )
                                 })
                         }))
+                        .when(self.panel == Panel::Debug, |v| {
+                            v.child(div().flex_1().min_h_0().child(self.debug_view(cx)))
+                        })
                         .when(self.panel == Panel::Language, |v| {
                             v.child(div().flex_1().min_h_0().child(self.language_view(cx)))
                         })

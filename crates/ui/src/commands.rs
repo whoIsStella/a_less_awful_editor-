@@ -63,6 +63,7 @@ enum Command {
     Files,
     Git,
     StartLanguage,
+    DebugTool(ide::DebugAction),
     Symbol(ide::Feature),
     Refresh,
     Output,
@@ -79,8 +80,8 @@ enum Command {
     Relocate,
     Export,
 }
-const MENU_NAMES: [&str; 7] = [
-    "File", "Edit", "View", "Navigate", "Terminal", "Binary", "Code",
+const MENU_NAMES: [&str; 8] = [
+    "File", "Edit", "View", "Navigate", "Terminal", "Binary", "Code", "Debug",
 ];
 fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
     use Command::*;
@@ -210,6 +211,32 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
                 "Surround with Braces",
                 "",
                 Edit(EditCommand::Surround('{', '}')),
+            ),
+        ],
+        7 => vec![
+            (
+                "Start / Continue",
+                "F5",
+                DebugTool(ide::DebugAction::Launch),
+            ),
+            (
+                "Toggle Breakpoint",
+                "F9",
+                DebugTool(ide::DebugAction::Toggle),
+            ),
+            ("Pause", "F7", DebugTool(ide::DebugAction::Pause)),
+            ("Step Over", "F6", DebugTool(ide::DebugAction::Over)),
+            ("Step Into", "F11", DebugTool(ide::DebugAction::Into)),
+            ("Step Out", "Shift+F11", DebugTool(ide::DebugAction::Out)),
+            (
+                "Stop Debugging",
+                "Shift+F5",
+                DebugTool(ide::DebugAction::Stop),
+            ),
+            (
+                "Toggle Watch for Selection",
+                "",
+                DebugTool(ide::DebugAction::Watch),
             ),
         ],
         _ => vec![
@@ -392,6 +419,7 @@ impl AppShell {
             NextMatch => self.find_match(false, cx),
             PreviousMatch => self.find_match(true, cx),
             Git => self.git_refresh(cx),
+            DebugTool(action) => self.debug_action(action, window, cx),
             StartLanguage => self.start_language(window, cx),
             Symbol(feature) => self.language_request(feature, window, cx),
             Files => {
@@ -503,7 +531,7 @@ impl AppShell {
             }))
     }
     pub(super) fn menu_popup(&self, index: usize, cx: &mut Context<Self>) -> Div {
-        let offsets = [0., 48., 98., 150., 231., 310., 370.];
+        let offsets = [0., 48., 98., 150., 231., 310., 370., 422.];
         div()
             .absolute()
             .top(px(28.0))

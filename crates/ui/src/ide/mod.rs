@@ -1,9 +1,11 @@
+mod debug;
 use super::*;
 mod git;
 
 #[derive(Default)]
 pub(crate) struct Ide {
     git: git::Git,
+    debugger: debug::Debugger,
     language: lsp::Language,
     polling: bool,
 }
@@ -42,6 +44,7 @@ fn button(
 }
 mod lsp;
 mod peer;
+pub(crate) use debug::DebugAction;
 pub(crate) use lsp::Feature;
 
 impl AppShell {
@@ -62,10 +65,10 @@ impl AppShell {
                             .stop(format!("{e} Check the server installation and restart."));
                         true
                     });
-                    if changed {
+                    if s.ide.debugger.poll() || changed {
                         cx.notify();
                     }
-                    s.ide.polling = s.ide.language.client.is_some();
+                    s.ide.polling = s.ide.language.client.is_some() || s.ide.debugger.active();
                     s.ide.polling
                 });
                 if !matches!(running, Ok(true)) {

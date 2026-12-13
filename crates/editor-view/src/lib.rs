@@ -37,6 +37,8 @@ impl gpui::EventEmitter<Submit> for EditorView {}
 pub struct EditorView {
     buffer: EditorBuffer,
     syntax: syntax::Syntax,
+    breakpoints: Vec<usize>,
+    debug_line: Option<usize>,
     gutter: f32,
     focus: FocusHandle,
     marked: Option<Range<usize>>,
@@ -53,6 +55,8 @@ impl EditorView {
         Self {
             buffer: EditorBuffer::with_text(text),
             syntax: syntax::Syntax::default(),
+            breakpoints: vec![],
+            debug_line: None,
             gutter: GUTTER,
             focus: cx.focus_handle(),
             marked: None,
@@ -78,6 +82,21 @@ impl EditorView {
             .unwrap_or_default()
     }
 
+    pub fn selected_identifier(&self) -> Option<String> {
+        if self.buffer.selection().range().len() > 128 {
+            return None;
+        }
+        let name = self.buffer.selected_text();
+        let mut chars = name.chars();
+        let first = chars.next()?;
+        ((first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some(name)
+    }
+    pub fn debug_markers(&mut self, points: Vec<usize>, line: Option<usize>) {
+        self.breakpoints = points;
+        self.debug_line = line;
+    }
     pub fn cursor_count(&self) -> usize {
         self.buffer.selections().count()
     }
@@ -675,11 +694,22 @@ impl Element for EditorElement {
                 let text = window
                     .text_system()
                     .shape_line(display.into(), font_size, &runs, None);
-                let label = format!("{:>5}", index + 1);
+                let marker = if editor.debug_line == Some(index) {
+                    "▶"
+                } else if editor.breakpoints.contains(&index) {
+                    "●"
+                } else {
+                    ""
+                };
+                let label = format!("{}{:>5}", marker, index + 1);
                 let run = TextRun {
                     len: label.len(),
                     font: style.font(),
-                    color: rgb(if index == editor.buffer.cursor().line {
+                    color: rgb(if editor.debug_line == Some(index) {
+                        0xe0af68
+                    } else if editor.breakpoints.contains(&index) {
+                        0xf7768e
+                    } else if index == editor.buffer.cursor().line {
                         0x7aa2f7
                     } else {
                         0x596579
