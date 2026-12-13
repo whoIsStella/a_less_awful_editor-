@@ -108,6 +108,11 @@ row to review its diff. A path can appear in both groups. **Side by side**
 aligns removed and added lines. **Unified** returns to a single column.
 **Open** opens the working file.
 
+Choose **History** to inspect the latest 100 first-parent commits on the
+current branch. Pick a commit, then a file. Merge diffs use the first parent.
+**Open working file** opens today's local copy. **Latest** reloads the log.
+**Changes** returns to staging. History review is read-only.
+
 - Save the text first if you want unsaved edits in the diff.
 - Choose **Stage hunk** or **Unstage hunk** for a modified text file.
   Use the file button for additions, deletions, exact renames or mode changes.
