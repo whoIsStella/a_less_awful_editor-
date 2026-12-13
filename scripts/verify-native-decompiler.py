@@ -220,7 +220,12 @@ def run_experiment(args):
         checked_command(root, "native-sleigh", [cpp / "sleigh_opt", "x86-64.slaspec", "x86-64.sla"], cwd=languages, timeout=60, env=native_env)
 
     (root / "add_one.c").write_text("unsigned int add_one(unsigned int value) { return value + 1u; }\n")
-    checked_command(root, "fixture-compile", [binaries["cc"], "-O1", "-fno-asynchronous-unwind-tables", "-fno-stack-protector", "-c", root / "add_one.c", "-o", root / "add_one.o"])
+    # Ubuntu toolchains may prepend an endbr64. Keep this byte-for-byte
+    # oracle stable without changing the worker or editor build flags.
+    checked_command(root, "fixture-compile", [
+        binaries["cc"], "-O1", "-fcf-protection=none", "-fno-asynchronous-unwind-tables",
+        "-fno-stack-protector", "-c", root / "add_one.c", "-o", root / "add_one.o",
+    ])
     checked_command(root, "fixture-extract", [binaries["objcopy"], "-O", "binary", "--only-section=.text", root / "add_one.o", root / "add_one.bin"])
     disassembly = checked_command(root, "independent-disassembly", [binaries["objdump"], "-d", root / "add_one.o"])
     fixture = (root / "add_one.bin").read_bytes()
