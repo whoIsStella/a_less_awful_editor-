@@ -1,0 +1,953 @@
+//! One explicitly started language server per window. The active text document
+//! is synchronized against its in-memory revision, independent of Save.
+use super::{
+    peer::{Peer, executable},
+    *,
+};
+use ale_editor_view::SyntaxLanguage;
+use serde_json::{Value, json};
+use std::{
+    ops::Range,
+    path::Path,
+    time::{Duration, Instant},
+};
+use url::Url;
+const MAX_SOURCE: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Feature {
+    Complete,
+    Hover,
+    Definition,
+    References,
+}
+impl Feature {
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Complete => ("completion", "completionProvider"),
+            Self::Hover => ("hover", "hoverProvider"),
+            Self::Definition => ("definition", "definitionProvider"),
+            Self::References => ("references", "referencesProvider"),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+struct Stamp {
+    editor: gpui::EntityId,
+    revision: u64,
+    caret: usize,
+}
+#[derive(Clone, Debug)]
+struct Choice {
+    label: String,
+    range: Range<usize>,
+    text: String,
+}
+#[derive(Clone)]
+struct Location {
+    label: String,
+    path: PathBuf,
+    line: usize,
+    column: usize,
+}
+struct Popup {
+    stamp: Stamp,
+    choices: Vec<Choice>,
+    selected: usize,
+}
+#[derive(Default)]
+pub(super) struct Language {
+    pub(super) client: Option<Client>,
+    message: String,
+    popup: Option<Popup>,
+    pending_auto: Option<(Instant, Stamp)>,
+    synced: Option<(gpui::EntityId, u64, PathBuf)>,
+}
+pub(super) struct Client {
+    peer: Peer,
+    root: PathBuf,
+    rust: bool,
+    name: String,
+    capabilities: Option<Value>,
+    document: Option<Document>,
+    version: u64,
+    seq: u64,
+    request: Option<(u64, Feature, usize, Instant)>,
+    started: Instant,
+    diagnostics: Vec<(Range<usize>, String)>,
+    results: Vec<Location>,
+    info: String,
+}
+struct Document {
+    uri: Url,
+    text: String,
+}
+impl Document {
+    fn position(&self, offset: usize) -> Option<Value> {
+        let byte = if let Some((i, _)) = self.text.char_indices().nth(offset) {
+            i
+        } else if offset == self.text.chars().count() {
+            self.text.len()
+        } else {
+            return None;
+        };
+        let prefix = &self.text[..byte];
+        Some(json!({"line":prefix.bytes().filter(|c|*c==b'\n').count(),
+            "character":prefix.rsplit('\n').next()?.encode_utf16().count()}))
+    }
+    fn offset(&self, pos: &Value) -> Option<usize> {
+        let line = usize::try_from(pos["line"].as_u64()?).ok()?;
+        let column = usize::try_from(pos["character"].as_u64()?).ok()?;
+        let start = if line == 0 {
+            0
+        } else {
+            self.text.match_indices('\n').nth(line - 1)?.0 + 1
+        };
+        let row = self.text[start..].split(['\r', '\n']).next()?;
+        let mut units = 0;
+        let mut offset = self.text[..start].chars().count();
+        for c in row.chars() {
+            if units >= column {
+                break;
+            }
+            units += c.len_utf16();
+            offset += 1;
+        }
+        (units == column).then_some(offset)
+    }
+    fn range(&self, r: &Value) -> Option<Range<usize>> {
+        let a = self.offset(&r["start"])?;
+        let b = self.offset(&r["end"])?;
+        (a <= b).then_some(a..b)
+    }
+}
+
+fn prefix(text: &str, caret: usize) -> (usize, String) {
+    let bytes = text
+        .char_indices()
+        .nth(caret)
+        .map(|x| x.0)
+        .unwrap_or(text.len());
+    let word = text[..bytes]
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    (caret.saturating_sub(word.chars().count()), word.into())
+}
+
+fn choices(doc: &Document, caret: usize, response: &Value) -> Vec<Choice> {
+    let (start, word) = prefix(&doc.text, caret);
+    let filter = word.to_lowercase();
+    let mut choices = Vec::new();
+    if let Some(items) = response.as_array().or_else(|| response["items"].as_array()) {
+        for item in items.iter().take(1000) {
+            if item["insertTextFormat"] == 2
+                || item["additionalTextEdits"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+            {
+                continue;
+            }
+            let Some(label) = item["label"].as_str() else {
+                continue;
+            };
+            let edit = &item["textEdit"];
+            let insertion = edit["newText"]
+                .as_str()
+                .or_else(|| item["insertText"].as_str())
+                .unwrap_or(label);
+            if insertion.len() > 8192 || insertion.contains('\0') || label.len() > 512 {
+                continue;
+            }
+            if !label.to_lowercase().contains(&filter)
+                && !insertion.to_lowercase().starts_with(&filter)
+            {
+                continue;
+            }
+            let range = if edit.is_null() {
+                start..caret
+            } else {
+                let Some(range) = doc.range(edit.get("range").unwrap_or(&edit["insert"])) else {
+                    continue;
+                };
+                if range.start > caret || range.end < caret {
+                    continue;
+                }
+                range
+            };
+            choices.push(Choice {
+                label: label.trim().into(),
+                text: insertion.into(),
+                range,
+            });
+            if choices.len() >= 80 {
+                break;
+            }
+        }
+    }
+    choices
+}
+fn local(text: &str, caret: usize) -> Vec<Choice> {
+    let (start, word) = prefix(text, caret);
+    let mut words = std::collections::BTreeSet::new();
+    for token in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if token.len() > word.len() && token.len() <= 128 && token.starts_with(&word) {
+            words.insert(token);
+            if words.len() == 80 {
+                break;
+            }
+        }
+    }
+    words
+        .into_iter()
+        .map(|w| Choice {
+            label: w.into(),
+            text: w.into(),
+            range: start..caret,
+        })
+        .collect()
+}
+
+impl Client {
+    fn start(root: PathBuf, rust: bool) -> Result<Self, String> {
+        let (key, name, args) = if rust {
+            ("ALE_RUST_ANALYZER", "rust-analyzer", vec![])
+        } else {
+            (
+                "ALE_CLANGD",
+                "clangd",
+                vec![
+                    "--background-index=false".into(),
+                    "--header-insertion=never".into(),
+                    "--enable-config=false".into(),
+                ],
+            )
+        };
+        let program = executable(key, name)?;
+        let uri = Url::from_directory_path(&root).map_err(|_| "Invalid workspace path")?;
+        let peer = Peer::start(program, args, &root);
+        peer.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "processId":std::process::id(),"rootUri":uri.as_str(),"workspaceFolders":[{"uri":uri.as_str(),"name":"workspace"}],
+            "capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"publishDiagnostics":{"versionSupport":true},"completion":{"completionItem":{"snippetSupport":false}}}}
+        }}))?;
+        Ok(Self {
+            peer,
+            root,
+            rust,
+            name: name.into(),
+            capabilities: None,
+            document: None,
+            version: 0,
+            seq: 1,
+            request: None,
+            started: Instant::now(),
+            diagnostics: vec![],
+            results: vec![],
+            info: "Initializing…".into(),
+        })
+    }
+    fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        self.peer
+            .send(json!({"jsonrpc":"2.0","method":method,"params":params}))
+    }
+    fn close(&mut self) -> Result<(), String> {
+        if let Some(old) = self.document.take() {
+            self.notify(
+                "textDocument/didClose",
+                json!({"textDocument":{"uri":old.uri.as_str()}}),
+            )?;
+        }
+        self.invalidate();
+        Ok(())
+    }
+    fn invalidate(&mut self) {
+        self.diagnostics.clear();
+        self.results.clear();
+        self.info.clear();
+        self.request = None;
+    }
+    fn sync(&mut self, path: &Path, language: SyntaxLanguage, text: String) -> Result<(), String> {
+        let uri = Url::from_file_path(path).map_err(|_| "Invalid document path")?;
+        if self.document.as_ref().is_some_and(|d| d.uri != uri) {
+            self.close()?;
+        }
+        self.version += 1;
+        self.invalidate();
+        let id = json!({"uri":uri.as_str(),"version":self.version});
+        if let Some(old) = &self.document {
+            let mut change = json!({"text":text});
+            let sync = &self.capabilities.as_ref().unwrap()["textDocumentSync"];
+            if sync == 2 || sync["change"] == 2 {
+                change["range"] = json!({"start":{"line":0,"character":0},"end":old.position(old.text.chars().count())});
+            }
+            self.notify(
+                "textDocument/didChange",
+                json!({"textDocument":id,"contentChanges":[change]}),
+            )?;
+        } else {
+            let lang = match language {
+                SyntaxLanguage::C => "c",
+                SyntaxLanguage::Cpp => "cpp",
+                SyntaxLanguage::Rust => "rust",
+            };
+            self.notify("textDocument/didOpen",json!({"textDocument":{"uri":uri.as_str(),"languageId":lang,"version":self.version,"text":text}}))?;
+        }
+        self.document = Some(Document { uri, text });
+        Ok(())
+    }
+    fn ask(&mut self, feature: Feature, caret: usize) -> Result<(), String> {
+        let (name, cap) = feature.names();
+        let caps = self
+            .capabilities
+            .as_ref()
+            .ok_or("Server is initializing.")?;
+        if caps[cap].is_null() || caps[cap] == false {
+            return Err(format!("{} does not support {name}.", self.name));
+        }
+        let doc = self
+            .document
+            .as_ref()
+            .ok_or("Open a matching source file inside the server workspace.")?;
+        let mut params = json!({"textDocument":{"uri":doc.uri.as_str()},"position":doc.position(caret).ok_or("Invalid cursor")?});
+        if feature == Feature::References {
+            params["context"] = json!({"includeDeclaration":true});
+        }
+        if let Some((id, _, _, _)) = self.request.take() {
+            self.notify("$/cancelRequest", json!({"id":id}))?;
+        }
+        self.seq += 1;
+        self.peer.send(json!({"jsonrpc":"2.0","id":self.seq,"method":format!("textDocument/{name}"),"params":params}))?;
+        self.request = Some((self.seq, feature, caret, Instant::now()));
+        self.info = format!("Requesting {name}…");
+        self.results.clear();
+        Ok(())
+    }
+
+    fn handle(&mut self, msg: Value) -> Result<Option<(usize, Vec<Choice>)>, String> {
+        let params = &msg["params"];
+        if let Some(method) = msg["method"].as_str() {
+            if !msg["id"].is_null() {
+                let id = &msg["id"];
+                let reply = if method == "workspace/configuration" {
+                    json!({"jsonrpc":"2.0","id":id,"result":vec![Value::Null;params["items"].as_array().map_or(0,Vec::len).min(256)]})
+                } else {
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported client request"}})
+                };
+                self.peer.send(reply)?;
+            } else if method == "textDocument/publishDiagnostics"
+                && let Some(doc) = &self.document
+                && params["uri"] == doc.uri.as_str()
+                && (params["version"].is_null() || params["version"] == self.version)
+            {
+                self.diagnostics = params["diagnostics"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(100)
+                    .filter_map(|d| {
+                        let range = doc.range(&d["range"])?;
+                        let kind = match d["severity"].as_u64() {
+                            Some(1) => "Error",
+                            Some(2) => "Warning",
+                            _ => "Note",
+                        };
+                        Some((
+                            range,
+                            format!(
+                                "{kind}  ·  {}:{}  {}",
+                                d["range"]["start"]["line"].as_u64()? + 1,
+                                d["range"]["start"]["character"].as_u64()? + 1,
+                                d["message"].as_str()?
+                            ),
+                        ))
+                    })
+                    .collect();
+            }
+            return Ok(None);
+        }
+        let result = &msg["result"];
+        if msg["id"] == 1 {
+            let caps = &result["capabilities"];
+            if !caps.is_object()
+                || caps["positionEncoding"]
+                    .as_str()
+                    .is_some_and(|s| s != "utf-16")
+            {
+                return Err(format!("Initialization failed: {}", msg["error"]));
+            }
+            if let Some(version) = result["serverInfo"]["version"].as_str() {
+                self.name.push(' ');
+                self.name.extend(version.chars().take(45));
+            }
+            self.capabilities = Some(caps.clone());
+            self.notify("initialized", json!({}))?;
+            self.info.clear();
+        } else if let Some((id, feature, caret, _)) = self.request
+            && msg["id"] == id
+        {
+            self.request = None;
+            let Some(doc) = &self.document else {
+                return Ok(None);
+            };
+            if let Some(error) = msg["error"]["message"].as_str() {
+                self.info = error.into();
+                return Ok(None);
+            }
+            match feature {
+                Feature::Complete => {
+                    let rows = choices(doc, caret, result);
+                    self.info = if rows.is_empty() {
+                        "No matching completions.".into()
+                    } else {
+                        String::new()
+                    };
+                    return Ok(Some((caret, rows)));
+                }
+                Feature::Hover => {
+                    let content = &result["contents"];
+                    self.info = content
+                        .as_str()
+                        .or_else(|| content["value"].as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if content.is_null() {
+                                "No hover information.".into()
+                            } else {
+                                content.to_string()
+                            }
+                        });
+                }
+                Feature::References | Feature::Definition => {
+                    self.results = result
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or(std::slice::from_ref(result))
+                        .iter()
+                        .take(150)
+                        .filter_map(|l| {
+                            let path = Url::parse(l["uri"].as_str()?).ok()?.to_file_path().ok()?;
+                            let pos = &l["range"]["start"];
+                            let line = usize::try_from(pos["line"].as_u64()?)
+                                .ok()?
+                                .checked_add(1)?;
+                            let column = usize::try_from(pos["character"].as_u64()?)
+                                .ok()?
+                                .checked_add(1)?;
+                            Some(Location {
+                                label: format!("{}:{line}:{column}", path.display()),
+                                path,
+                                line,
+                                column,
+                            })
+                        })
+                        .collect();
+                    self.info = format!("{} locations", self.results.len());
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.close();
+        let _ = self
+            .peer
+            .send(json!({"jsonrpc":"2.0","method":"shutdown","id":self.seq+1,"params":null}));
+        let _ = self.notify("exit", Value::Null);
+    }
+}
+
+impl Language {
+    pub(super) fn stop(&mut self, message: String) {
+        *self = Self {
+            message,
+            ..Default::default()
+        };
+    }
+    fn sync(
+        &mut self,
+        editor: &Entity<EditorView>,
+        path: Option<&Path>,
+        cx: &Context<AppShell>,
+    ) -> Result<bool, String> {
+        let Some(client) = &mut self.client else {
+            return Ok(false);
+        };
+        if client.capabilities.is_none() {
+            return Ok(false);
+        }
+        let view = editor.read(cx);
+        let compatible = path.zip(view.syntax_language()).filter(|(p, lang)| {
+            p.starts_with(&client.root)
+                && (*lang == SyntaxLanguage::Rust) == client.rust
+                && view.len_bytes() <= MAX_SOURCE
+        });
+        let Some((path, lang)) = compatible else {
+            if self.synced.take().is_some() {
+                client.close()?;
+                self.pending_auto = None;
+                return Ok(true);
+            }
+            return Ok(false);
+        };
+        let key = (editor.entity_id(), view.content_revision(), path.to_owned());
+        if self.synced.as_ref() == Some(&key) {
+            return Ok(false);
+        }
+        let editing = self
+            .synced
+            .as_ref()
+            .is_some_and(|old| old.0 == key.0 && old.2 == key.2);
+        let text = view.text();
+        let stamp = stamp(editor, cx);
+        self.pending_auto = if editing
+            && view.cursor_count() == 1
+            && view.selection().range().is_empty()
+            && prefix(&text, stamp.caret).1.chars().count() >= 2
+        {
+            Some((Instant::now(), stamp))
+        } else {
+            None
+        };
+        client.sync(path, lang, text)?;
+        self.synced = Some(key);
+        Ok(true)
+    }
+}
+fn stamp(editor: &Entity<EditorView>, cx: &Context<AppShell>) -> Stamp {
+    let view = editor.read(cx);
+    Stamp {
+        editor: editor.entity_id(),
+        revision: view.content_revision(),
+        caret: view.selection().head,
+    }
+}
+
+impl AppShell {
+    pub(crate) fn start_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel = Panel::Language;
+        self.panels_visible = true;
+        cx.notify();
+        let Some((path, lang)) = self
+            .path
+            .as_ref()
+            .zip(self.editor.read(cx).syntax_language())
+        else {
+            self.ide.language.message = "Open a C, C++ or Rust file first.".into();
+            return;
+        };
+        let root = self
+            .explorer_tree
+            .root
+            .clone()
+            .filter(|root| path.starts_with(root))
+            .unwrap_or_else(|| path.parent().unwrap().to_owned());
+        let rust = lang == SyntaxLanguage::Rust;
+        let name = if rust { "rust-analyzer" } else { "clangd" };
+        let answer=window.prompt(PromptLevel::Warning,"Start language server?",
+            Some(&format!("{name} will read {} and receive edits. Project build scripts and macros may execute. Only start it for trusted code.",root.display())),
+            &[PromptButton::Cancel("Cancel".into()),PromptButton::Other("Start".into())],cx);
+        let folder = self.explorer_tree.root.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if matches!(answer.await, Ok(1)) {
+                let _ = this.update_in(cx, |s, window, cx| {
+                    if s.explorer_tree.root != folder {
+                        return;
+                    }
+                    s.ide.language = Language::default();
+                    match Client::start(root, rust) {
+                        Ok(client) => {
+                            s.ide.language.client = Some(client);
+                            s.start_polling(window, cx);
+                        }
+                        Err(error) => s.ide.language.message = error,
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+    pub(super) fn poll_language(
+        &mut self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Result<bool, String> {
+        let state = &mut self.ide.language;
+        let mut changed = state.sync(&self.editor, self.path.as_deref(), cx)?;
+        let Some(client) = &mut state.client else {
+            return Ok(false);
+        };
+        if client.capabilities.is_none() && client.started.elapsed() > Duration::from_secs(20) {
+            return Err("Initialization timed out.".into());
+        }
+        let current = stamp(&self.editor, cx);
+        let focused =
+            self.editor.read(cx).focus_handle(cx).is_focused(window) && !self.systems_active;
+        if let Some((at, origin)) = &state.pending_auto
+            && at.elapsed() >= Duration::from_millis(220)
+        {
+            if focused && *origin == current && client.request.is_none() {
+                let _ = client.ask(Feature::Complete, current.caret);
+            }
+            state.pending_auto = None;
+        }
+        if client
+            .request
+            .is_some_and(|(_, _, _, at)| at.elapsed() > Duration::from_secs(10))
+        {
+            client.request = None;
+            client.info = "Request timed out. Retry or restart the server.".into();
+            changed = true;
+        }
+        for _ in 0..12 {
+            let Some(msg) = client.peer.next()? else {
+                break;
+            };
+            if let Some((caret, choices)) = client.handle(msg)?
+                && caret == current.caret
+                && focused
+                && !choices.is_empty()
+                && self.editor.read(cx).cursor_count() == 1
+            {
+                state.popup = Some(Popup {
+                    stamp: current.clone(),
+                    choices,
+                    selected: 0,
+                });
+            }
+            changed = true;
+        }
+        Ok(changed)
+    }
+    pub(crate) fn language_request(
+        &mut self,
+        feature: Feature,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.systems_active {
+            return;
+        }
+        let state = &mut self.ide.language;
+        let view = self.editor.read(cx);
+        if view.cursor_count() != 1
+            || view.len_bytes() > MAX_SOURCE
+            || !view.selection().range().is_empty()
+        {
+            self.status = "Use one caret in a source file up to 1 MiB.".into();
+            cx.notify();
+            return;
+        }
+        let current = stamp(&self.editor, cx);
+        view.focus_handle(cx).focus(window);
+        state.popup = None;
+        let result = state
+            .sync(&self.editor, self.path.as_deref(), cx)
+            .and_then(|_| {
+                state.pending_auto = None;
+                state
+                    .client
+                    .as_mut()
+                    .ok_or("Start a language server first.".to_owned())?
+                    .ask(feature, current.caret)
+            });
+        if feature != Feature::Complete {
+            self.panel = Panel::Language;
+            self.panels_visible = true;
+        }
+        if let Err(message) = result {
+            if feature == Feature::Complete {
+                let choices = local(&view.text(), current.caret);
+                if !choices.is_empty() {
+                    state.popup = Some(Popup {
+                        stamp: current,
+                        choices,
+                        selected: 0,
+                    });
+                } else {
+                    self.status = format!("No matching words. {message}");
+                }
+            } else {
+                state.message = message;
+            }
+        } else {
+            state.message.clear();
+        }
+        cx.notify();
+    }
+    pub(crate) fn check_popup(&mut self, window: &Window, cx: &Context<Self>) {
+        let state = &mut self.ide.language;
+        if state.popup.as_ref().is_some_and(|p| {
+            p.stamp != stamp(&self.editor, cx)
+                || self.systems_active
+                || !self.editor.read(cx).focus_handle(cx).is_focused(window)
+                || self.editor.read(cx).cursor_count() != 1
+                || !self.editor.read(cx).selection().range().is_empty()
+        }) {
+            state.popup = None;
+        }
+    }
+    fn accept_completion(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(p) = self.ide.language.popup.take()
+            && p.stamp == stamp(&self.editor, cx)
+            && let Some(choice) = p.choices.get(index)
+        {
+            self.editor.update(cx, |view, cx| {
+                view.replace_range(choice.range.clone(), &choice.text, cx)
+            });
+        }
+        cx.notify();
+    }
+    pub(crate) fn completion_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.check_popup(window, cx);
+        let Some(p) = &mut self.ide.language.popup else {
+            return;
+        };
+        let n = p.choices.len();
+        let i = p.selected;
+        match event.keystroke.key.as_str() {
+            "up" => p.selected = (i + n - 1) % n,
+            "down" => p.selected = (i + 1) % n,
+            "tab" | "enter" => self.accept_completion(i, cx),
+            "escape" => self.ide.language.popup = None,
+            _ => return,
+        }
+        cx.notify();
+        cx.stop_propagation();
+    }
+    pub(crate) fn completion_popup(&self, cx: &mut Context<Self>) -> Div {
+        let Some(p) = &self.ide.language.popup else {
+            return div();
+        };
+        let first = p
+            .selected
+            .saturating_sub(3)
+            .min(p.choices.len().saturating_sub(7));
+        div()
+            .absolute()
+            .top(px(76.))
+            .right(px(16.))
+            .w(px(340.))
+            .p_2()
+            .bg(rgb(0x1b2028))
+            .border_1()
+            .border_color(rgb(0x465064))
+            .shadow_lg()
+            .occlude()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(0xabb9cf))
+                    .child(format!(
+                        "Suggestions   {} / {}     Tab accept   Esc close",
+                        p.selected + 1,
+                        p.choices.len()
+                    )),
+            )
+            .children(
+                p.choices
+                    .iter()
+                    .enumerate()
+                    .skip(first)
+                    .take(7)
+                    .map(|(i, c)| {
+                        button(("choice", i), c.label.clone())
+                            .truncate()
+                            .when(i == p.selected, |v| v.bg(rgb(0x30436a)))
+                            .on_click(cx.listener(move |s, _, _, cx| s.accept_completion(i, cx)))
+                    }),
+            )
+    }
+    pub(crate) fn language_view(&self, cx: &mut Context<Self>) -> Div {
+        let state = &self.ide.language;
+        let active = state.client.is_some();
+        let mut toolbar = bar()
+            .child(
+                button("lsp-start", if active { "Restart" } else { "Start server" })
+                    .on_click(cx.listener(|s, _, w, cx| s.start_language(w, cx))),
+            )
+            .when(active, |b| {
+                b.child(
+                    button("lsp-stop", "Stop").on_click(cx.listener(|s, _, _, cx| {
+                        s.ide.language.stop("Server stopped.".into());
+                        cx.notify();
+                    })),
+                )
+            });
+        for (action, label) in [
+            (Feature::Complete, "Complete"),
+            (Feature::Hover, "Hover"),
+            (Feature::Definition, "Definition"),
+            (Feature::References, "References"),
+        ] {
+            toolbar = toolbar.child(
+                button(label, label)
+                    .on_click(cx.listener(move |s, _, w, cx| s.language_request(action, w, cx))),
+            );
+        }
+        let mut list = div()
+            .id("language-results")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        if !state.message.is_empty() {
+            list = list.child(state.message.clone());
+        }
+        if let Some(client) = &state.client {
+            list = list
+                .child(format!(
+                    "{}   ·   {}   ·   {} diagnostics",
+                    client.name,
+                    client.root.display(),
+                    client.diagnostics.len()
+                ))
+                .child(div().whitespace_normal().child(client.info.clone()));
+            for (i, location) in client.results.iter().cloned().enumerate() {
+                list = list.child(
+                    button(("location", i), location.label).on_click(cx.listener(
+                        move |s, _, w, cx| {
+                            s.open_lsp_target(
+                                location.path.clone(),
+                                location.line,
+                                location.column,
+                                w,
+                                cx,
+                            )
+                        },
+                    )),
+                );
+            }
+            for (i, (range, label)) in client.diagnostics.iter().cloned().enumerate() {
+                list = list.child(
+                    button(("diagnostic", i), label)
+                        .whitespace_normal()
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if s.ide
+                                .language
+                                .synced
+                                .as_ref()
+                                .is_some_and(|(id, rev, path)| {
+                                    *id == s.editor.entity_id()
+                                        && *rev == s.editor.read(cx).content_revision()
+                                        && Some(path) == s.path.as_ref()
+                                })
+                            {
+                                s.editor
+                                    .update(cx, |e, cx| e.select_range(range.clone(), cx));
+                                s.show_editor(w, cx);
+                            }
+                        })),
+                );
+            }
+        } else if state.message.is_empty() {
+            list=list.child("Open a trusted C, C++ or Rust source file and start a server. Ctrl+Space also works offline.");
+        }
+        pane().child(toolbar).child(list)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    #[test]
+    fn utf16_positions_reject_split_surrogates_and_invalid_edits() {
+        let doc = Document {
+            uri: Url::parse("file:///test.c").unwrap(),
+            text: "a\r\nλ🦀foo".into(),
+        };
+        assert_eq!(doc.position(5).unwrap(), json!({"line":1,"character":3}));
+        assert_eq!(doc.offset(&json!({"line":1,"character":2})), None);
+        let range = json!({"start":doc.position(5),"end":doc.position(8)});
+        let rows = choices(
+            &doc,
+            8,
+            &json!([{"label":"foobar","textEdit":{"range":range,"newText":"foobar"}},{"label":"foo","insertTextFormat":2}]),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].range, 5..8);
+    }
+    #[gpui::test]
+    fn offline_completion_undo_and_dismiss(cx: &mut TestAppContext) {
+        let (shell, cx) = cx.add_window_view(AppShell::new);
+        cx.simulate_input("gesture gest");
+        cx.dispatch_action(CompleteWord);
+        cx.simulate_keystrokes("tab");
+        cx.update(|_, cx| assert_eq!(shell.read(cx).editor.read(cx).text(), "gesture gesture"));
+        cx.simulate_keystrokes("ctrl-z");
+        cx.dispatch_action(CompleteWord);
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| assert_eq!(shell.read(cx).editor.read(cx).text(), "gesture gest"));
+    }
+    fn until(client: &mut Client, done: impl Fn(&Client) -> bool) -> Vec<Choice> {
+        let start = Instant::now();
+        while !done(client) {
+            assert!(
+                start.elapsed() < Duration::from_secs(25),
+                "timeout {} {} {:?}",
+                client.name,
+                client.info,
+                client.diagnostics
+            );
+            if let Some(msg) = client.peer.next().unwrap() {
+                if let Some((_, items)) = client.handle(msg).unwrap() {
+                    return items;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        vec![]
+    }
+    #[test]
+    #[ignore = "requires installed clangd and rust-analyzer"]
+    fn real_servers() {
+        for rust in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = Client::start(dir.path().into(), rust).unwrap();
+            until(&mut c, |c| c.capabilities.is_some());
+            let path = dir.path().join(if rust { "main.rs" } else { "source λ.c" });
+            let lang = if rust {
+                SyntaxLanguage::Rust
+            } else {
+                SyntaxLanguage::C
+            };
+            let good = if rust {
+                "fn main() { let x = 1; }"
+            } else {
+                "int answer(void){return 42;}\nint main(void){return answer();}"
+            };
+            std::fs::write(&path, good).unwrap();
+            c.sync(&path, lang, good.into()).unwrap();
+            if !rust {
+                let bad = "int answer(void){return 42;}\nint main(void){/*🦀*/return ans;}";
+                c.sync(&path, lang, bad.into()).unwrap();
+                until(&mut c, |c| !c.diagnostics.is_empty());
+                let caret = bad.chars().count() - 2;
+                c.ask(Feature::Complete, caret).unwrap();
+                let items = until(&mut c, |c| c.request.is_none());
+                assert!(
+                    items.iter().any(|i| i.text.contains("answer")),
+                    "{:?} {}",
+                    items,
+                    c.info
+                );
+                c.sync(&path, lang, good.into()).unwrap();
+                c.ask(Feature::Definition, good.len() - 6).unwrap();
+                until(&mut c, |c| c.request.is_none());
+                assert!(!c.results.is_empty(), "{}", c.info);
+            } else {
+                c.sync(&path, lang, "fn main() { let y = 2; }".into())
+                    .unwrap();
+            }
+            c.close().unwrap();
+            assert!(c.document.is_none());
+        }
+    }
+}

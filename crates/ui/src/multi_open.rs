@@ -10,6 +10,27 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_at(paths, line, column, false, window, cx);
+    }
+    pub(crate) fn open_lsp_target(
+        &mut self,
+        path: PathBuf,
+        line: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_at(vec![path], line, column, true, window, cx);
+    }
+    fn open_at(
+        &mut self,
+        paths: Vec<PathBuf>,
+        line: usize,
+        column: usize,
+        utf16: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             self.status = "Wait for the current file operation before opening files.".into();
             cx.notify();
@@ -81,6 +102,22 @@ impl AppShell {
                     }
                     if !failed && this.path.as_ref() == Some(&path) {
                         this.editor.update(cx, |editor, cx| {
+                            let column = if utf16 {
+                                let mut units = 0;
+                                1 + editor
+                                    .text()
+                                    .split('\n')
+                                    .nth(line.saturating_sub(1))
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take_while(|c| {
+                                        units += c.len_utf16();
+                                        units < column
+                                    })
+                                    .count()
+                            } else {
+                                column
+                            };
                             editor.go_to_location(
                                 line.saturating_sub(1),
                                 column.saturating_sub(1),

@@ -65,6 +65,10 @@ actions!(
         QuickOpen,
         CommandPalette,
         FormatDocument,
+        CompleteWord,
+        SymbolDefinition,
+        SymbolReferences,
+        SymbolHover,
         FindWorkspace,
         FindNext,
         FindPrevious,
@@ -94,6 +98,7 @@ enum Intent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
     Git,
+    Language,
     Terminal,
     Output,
 }
@@ -102,6 +107,7 @@ impl Panel {
     fn label(self) -> &'static str {
         match self {
             Self::Git => "GIT",
+            Self::Language => "LANGUAGE",
             Self::Terminal => "TERMINAL",
             Self::Output => "OUTPUT",
         }
@@ -109,7 +115,7 @@ impl Panel {
 
     fn message(self) -> &'static str {
         match self {
-            Self::Git => "",
+            Self::Git | Self::Language => "",
             Self::Terminal => "Select Terminal to start a shell.",
             Self::Output => "Open: Ctrl+O | Find: Ctrl+F | Go to line: Ctrl+G | Menus: F10",
         }
@@ -400,6 +406,7 @@ impl AppShell {
     }
 
     fn select_folder(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.ide = Default::default();
         self.begin_session(path.clone(), window, cx);
         if let Some(terminal) = &self.terminal {
             terminal.update(cx, |terminal, _| {
@@ -854,6 +861,7 @@ impl AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.check_popup(window, cx);
         self.watch_editor_focus(window, cx);
         let position = self.editor.read(cx).cursor();
         let text_dirty = self.editor.read(cx).is_dirty();
@@ -912,7 +920,7 @@ impl Render for AppShell {
         } else {
             px(104.0)
         };
-        let tabs = [Panel::Terminal, Panel::Output, Panel::Git]
+        let tabs = [Panel::Terminal, Panel::Output, Panel::Git, Panel::Language]
             .into_iter()
             .map(|panel| {
                 let active = panel == self.panel;
@@ -920,6 +928,7 @@ impl Render for AppShell {
                     Panel::Terminal => "Terminal",
                     Panel::Output => "Output",
                     Panel::Git => "Git",
+                    Panel::Language => "Language",
                 };
                 div()
                     .id(panel.label())
@@ -947,6 +956,19 @@ impl Render for AppShell {
             })
             .collect::<Vec<_>>();
         div()
+            .capture_key_down(cx.listener(Self::completion_key))
+            .on_action(cx.listener(|s, _: &CompleteWord, w, cx| {
+                s.language_request(ide::Feature::Complete, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SymbolDefinition, w, cx| {
+                s.language_request(ide::Feature::Definition, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SymbolReferences, w, cx| {
+                s.language_request(ide::Feature::References, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SymbolHover, w, cx| {
+                s.language_request(ide::Feature::Hover, w, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &FormatDocument, window, cx| {
                     this.format_document(window, cx)
@@ -1186,6 +1208,9 @@ impl Render for AppShell {
                                     )
                                 })
                         }))
+                        .when(self.panel == Panel::Language, |v| {
+                            v.child(div().flex_1().min_h_0().child(self.language_view(cx)))
+                        })
                         .when(self.panel == Panel::Git, |v| {
                             v.child(div().flex_1().min_h_0().child(self.git_view(cx)))
                         })
@@ -1233,6 +1258,7 @@ impl Render for AppShell {
                     )
                     .child(div().max_w(px(220.0)).min_w_0().truncate().child(location)),
             )
+            .child(self.completion_popup(cx))
             .when(self.commands.palette.visible, |root| {
                 root.child(self.palette_popup(cx))
             })

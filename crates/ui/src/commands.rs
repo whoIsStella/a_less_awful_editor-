@@ -62,6 +62,8 @@ enum Command {
     Line,
     Files,
     Git,
+    StartLanguage,
+    Symbol(ide::Feature),
     Refresh,
     Output,
     Panels,
@@ -136,6 +138,19 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
             ("Focus Terminal", "Ctrl+Alt+T", Terminal),
         ],
         3 => vec![
+            ("Start Language Server", "", StartLanguage),
+            ("Autocomplete", "Ctrl+Space", Symbol(ide::Feature::Complete)),
+            ("Go to Definition", "F12", Symbol(ide::Feature::Definition)),
+            (
+                "Find References",
+                "Shift+F12",
+                Symbol(ide::Feature::References),
+            ),
+            (
+                "Hover Information",
+                "Ctrl+Shift+H",
+                Symbol(ide::Feature::Hover),
+            ),
             ("Go to Line…", "Ctrl+G", Line),
             ("Next Match", "F3", NextMatch),
             ("Previous Match", "Shift+F3", PreviousMatch),
@@ -377,6 +392,8 @@ impl AppShell {
             NextMatch => self.find_match(false, cx),
             PreviousMatch => self.find_match(true, cx),
             Git => self.git_refresh(cx),
+            StartLanguage => self.start_language(window, cx),
+            Symbol(feature) => self.language_request(feature, window, cx),
             Files => {
                 self.explorer_visible = !self.explorer_visible;
                 self.schedule_session_checkpoint(cx);

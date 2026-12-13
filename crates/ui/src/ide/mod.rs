@@ -4,6 +4,8 @@ mod git;
 #[derive(Default)]
 pub(crate) struct Ide {
     git: git::Git,
+    language: lsp::Language,
+    polling: bool,
 }
 fn pane() -> Div {
     div()
@@ -37,4 +39,40 @@ fn button(
         .bg(rgb(0x222b39))
         .hover(|s| s.bg(rgb(0x324663)))
         .child(label.into())
+}
+mod lsp;
+mod peer;
+pub(crate) use lsp::Feature;
+
+impl AppShell {
+    fn start_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ide.polling {
+            return;
+        }
+        self.ide.polling = true;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(60))
+                    .await;
+                let running = this.update_in(cx, |s, w, cx| {
+                    let changed = s.poll_language(w, cx).unwrap_or_else(|e| {
+                        s.ide
+                            .language
+                            .stop(format!("{e} Check the server installation and restart."));
+                        true
+                    });
+                    if changed {
+                        cx.notify();
+                    }
+                    s.ide.polling = s.ide.language.client.is_some();
+                    s.ide.polling
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
 }

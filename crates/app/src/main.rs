@@ -3,10 +3,10 @@ mod cli;
 mod reuse;
 
 use ale_ui::{
-    AppShell, Close, CommandPalette, Find, FindNext, FindPrevious, FindWorkspace, FocusEditor,
-    FocusTerminal, FormatDocument, GoToLine, InspectBinary, NewDocument, NextDocument, Open,
-    OpenFolder, OpenMenu, QuickOpen, Quit, Save, SaveAs, ShowAssembly, ShowBytes, ShowEditor,
-    ShowOverview, TogglePanels,
+    AppShell, Close, CommandPalette, CompleteWord, Find, FindNext, FindPrevious, FindWorkspace,
+    FocusEditor, FocusTerminal, FormatDocument, GoToLine, InspectBinary, NewDocument, NextDocument,
+    Open, OpenFolder, OpenMenu, QuickOpen, Quit, Save, SaveAs, ShowAssembly, ShowBytes, ShowEditor,
+    ShowOverview, SymbolDefinition, SymbolHover, SymbolReferences, TogglePanels,
 };
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
@@ -82,6 +82,10 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new(&format!("{modifier}-shift-p"), CommandPalette, None),
             KeyBinding::new("alt-shift-f", FormatDocument, None),
+            KeyBinding::new(&format!("{modifier}-space"), CompleteWord, None),
+            KeyBinding::new("f12", SymbolDefinition, None),
+            KeyBinding::new("shift-f12", SymbolReferences, None),
+            KeyBinding::new(&format!("{modifier}-shift-h"), SymbolHover, None),
             KeyBinding::new("f1", CommandPalette, None),
             KeyBinding::new(&format!("{modifier}-p"), QuickOpen, None),
             KeyBinding::new(&format!("{modifier}-n"), NewDocument, None),
