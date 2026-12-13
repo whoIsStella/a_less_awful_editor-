@@ -74,7 +74,8 @@ pub(super) struct Language {
 pub(super) struct Client {
     peer: Peer,
     root: PathBuf,
-    rust: bool,
+    server: Server,
+    program: PathBuf,
     name: String,
     capabilities: Option<Value>,
     document: Option<Document>,
@@ -295,29 +296,77 @@ fn local(text: &str, caret: usize) -> Vec<Choice> {
         .collect()
 }
 
-impl Client {
-    fn start(root: PathBuf, rust: bool) -> Result<Self, String> {
-        let (key, name, args) = if rust {
-            ("ALE_RUST_ANALYZER", "rust-analyzer", vec![])
-        } else {
-            (
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Server {
+    Clangd,
+    RustAnalyzer,
+    Pyright,
+    TypeScript,
+    Go,
+    Json,
+}
+
+impl Server {
+    fn builtin(language: SyntaxLanguage) -> Self {
+        match language {
+            SyntaxLanguage::C | SyntaxLanguage::Cpp => Self::Clangd,
+            SyntaxLanguage::Rust => Self::RustAnalyzer,
+            SyntaxLanguage::Python => Self::Pyright,
+            SyntaxLanguage::JavaScript
+            | SyntaxLanguage::Jsx
+            | SyntaxLanguage::TypeScript
+            | SyntaxLanguage::Tsx => Self::TypeScript,
+            SyntaxLanguage::Go => Self::Go,
+            SyntaxLanguage::Json => Self::Json,
+        }
+    }
+
+    fn resolve(&self) -> Result<(PathBuf, Vec<String>), String> {
+        let (key, name, args): (_, _, &[&str]) = match self {
+            Self::Clangd => (
                 "ALE_CLANGD",
                 "clangd",
-                vec![
-                    "--header-insertion=never".into(),
-                    "--enable-config=false".into(),
-                ],
-            )
+                &["--header-insertion=never", "--enable-config=false"],
+            ),
+            Self::RustAnalyzer => ("ALE_RUST_ANALYZER", "rust-analyzer", &[]),
+            Self::Pyright => ("ALE_PYRIGHT", "pyright-langserver", &["--stdio"]),
+            Self::TypeScript => (
+                "ALE_TYPESCRIPT_SERVER",
+                "typescript-language-server",
+                &["--stdio"],
+            ),
+            Self::Go => ("ALE_GOPLS", "gopls", &[]),
+            Self::Json => (
+                "ALE_JSON_SERVER",
+                "vscode-json-language-server",
+                &["--stdio"],
+            ),
         };
         let program = executable(key, name)?;
-        if rust
+        if *self == Server::RustAnalyzer
             && let Ok(target) = program.canonicalize()
             && target.file_stem().is_some_and(|n| n == "rustup")
         {
             return Err("Set ALE_RUST_ANALYZER to the absolute path from rustup which rust-analyzer (install the component first).".into());
         }
+        Ok((program, args.iter().map(|s| s.to_string()).collect()))
+    }
+}
+
+impl Client {
+    #[cfg(test)]
+    fn start(root: PathBuf, server: Server) -> Result<Self, String> {
+        let (program, args) = server.resolve()?;
+        Self::connect(root, server, program, args)
+    }
+    fn connect(
+        root: PathBuf,
+        server: Server,
+        program: PathBuf,
+        args: Vec<String>,
+    ) -> Result<Self, String> {
         let uri = Url::from_directory_path(&root).map_err(|_| "Invalid workspace path")?;
-        let peer = Peer::start(program, args, &root);
+        let peer = Peer::start(program.clone(), args, &root);
         peer.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
             "processId":std::process::id(),"rootUri":uri.as_str(),"workspaceFolders":[{"uri":uri.as_str(),"name":"workspace"}],
             "capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"signatureHelp":{"signatureInformation":{"parameterInformation":{"labelOffsetSupport":true},"activeParameterSupport":true}},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"publishDiagnostics":{"versionSupport":true},"completion":{"completionItem":{"snippetSupport":false}}}}
@@ -325,8 +374,13 @@ impl Client {
         Ok(Self {
             peer,
             root,
-            rust,
-            name: name.into(),
+            server,
+            name: program
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            program,
             capabilities: None,
             document: None,
             version: 0,
@@ -389,11 +443,7 @@ impl Client {
                 json!({"textDocument":id,"contentChanges":[change]}),
             )?;
         } else {
-            let lang = match language {
-                SyntaxLanguage::C => "c",
-                SyntaxLanguage::Cpp => "cpp",
-                SyntaxLanguage::Rust => "rust",
-            };
+            let lang = language.id();
             self.notify("textDocument/didOpen",json!({"textDocument":{"uri":uri.as_str(),"languageId":lang,"version":self.version,"text":text}}))?;
         }
         self.document = Some(Document { uri, snapshot });
@@ -627,7 +677,7 @@ impl Language {
         let view = editor.read(cx);
         let compatible = path.zip(view.syntax_language()).filter(|(p, lang)| {
             p.starts_with(&client.root)
-                && (*lang == SyntaxLanguage::Rust) == client.rust
+                && Server::builtin(*lang) == client.server
                 && view.len_bytes() <= MAX_SOURCE
         });
         let Some((path, lang)) = compatible else {
@@ -733,7 +783,7 @@ impl AppShell {
             .as_ref()
             .zip(self.editor.read(cx).syntax_language())
         else {
-            self.ide.language.message = "Open a C, C++ or Rust file first.".into();
+            self.ide.language.message = "Open a supported source file first.".into();
             return;
         };
         let root = self
@@ -742,10 +792,18 @@ impl AppShell {
             .clone()
             .filter(|root| path.starts_with(root))
             .unwrap_or_else(|| path.parent().unwrap().to_owned());
-        let rust = lang == SyntaxLanguage::Rust;
-        let name = if rust { "rust-analyzer" } else { "clangd" };
+        let server = Server::builtin(lang);
+        let (program, args) = match server.resolve() {
+            Ok(launch) => launch,
+            Err(error) => {
+                self.ide.language.message = error;
+                return;
+            }
+        };
         let details = format!(
-            "{name} will read {} and receive edits. Project build scripts and macros may execute. Only start it for trusted code.",
+            "Run {} {} for {}? It receives edits and may run project build scripts or macros. Only start a trusted server for trusted code.",
+            program.display(),
+            shell_words::join(&args),
             root.display()
         );
         let answer = window.prompt(
@@ -766,7 +824,7 @@ impl AppShell {
                         return;
                     }
                     s.ide.language = Language::default();
-                    match Client::start(root, rust) {
+                    match Client::connect(root, server, program, args) {
                         Ok(client) => {
                             s.ide.language.client = Some(client);
                             s.start_polling(window, cx);
@@ -1075,6 +1133,12 @@ impl AppShell {
                     client.root.display(),
                     client.diagnostics.len()
                 ))
+                .child(
+                    div()
+                        .text_color(rgb(0x9caec9))
+                        .whitespace_normal()
+                        .child(client.program.display().to_string()),
+                )
                 .child(div().whitespace_normal().child(client.info.clone()));
             for (i, location) in client.results.iter().cloned().enumerate() {
                 list = list.child(
@@ -1193,7 +1257,15 @@ mod tests {
     fn real_servers() {
         for rust in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let mut c = Client::start(dir.path().into(), rust).unwrap();
+            let mut c = Client::start(
+                dir.path().into(),
+                if rust {
+                    Server::RustAnalyzer
+                } else {
+                    Server::Clangd
+                },
+            )
+            .unwrap();
             until(&mut c, |c| c.capabilities.is_some());
             let path = dir.path().join(if rust { "main.rs" } else { "source λ.c" });
             let lang = if rust {
@@ -1289,7 +1361,7 @@ mod tests {
             serde_json::to_vec(&commands).unwrap(),
         )
         .unwrap();
-        let mut client = Client::start(root.into(), false).unwrap();
+        let mut client = Client::start(root.into(), Server::Clangd).unwrap();
         until(&mut client, |c| c.capabilities.is_some());
         client
             .sync(&source, SyntaxLanguage::C, buffer(body))
@@ -1333,7 +1405,7 @@ mod tests {
         let path = root.join("src/lib.rs");
         let good = "pub fn answer() -> u8 { 42 }\npub fn result() -> u8 { answer() }\n";
         std::fs::write(&path, good).unwrap();
-        let mut client = Client::start(root.into(), true).unwrap();
+        let mut client = Client::start(root.into(), Server::RustAnalyzer).unwrap();
         until(&mut client, |c| c.capabilities.is_some());
         let bad = good.replace(" { answer() }", " { ans }");
         client
@@ -1413,7 +1485,7 @@ mod tests {
         let path = dir.path().join("call.c");
         let text = "struct Point { int height; };\nint scale(int x, int factor);\nint main(void) { struct Point point; return scale(point.height, 3); }\n";
         std::fs::write(&path, text).unwrap();
-        let mut client = Client::start(dir.path().into(), false).unwrap();
+        let mut client = Client::start(dir.path().into(), Server::Clangd).unwrap();
         until(&mut client, |c| c.capabilities.is_some());
         client.sync(&path, SyntaxLanguage::C, buffer(text)).unwrap();
         client
@@ -1446,7 +1518,7 @@ mod tests {
         let path = dir.path().join("interface.cpp");
         let code = "struct Shape { virtual int area() = 0; };\nstruct Square : Shape { int area() override {return 4;} };\n";
         std::fs::write(&path, code).unwrap();
-        let mut client = Client::start(dir.path().into(), false).unwrap();
+        let mut client = Client::start(dir.path().into(), Server::Clangd).unwrap();
         until(&mut client, |c| c.capabilities.is_some());
         client
             .sync(&path, SyntaxLanguage::Cpp, buffer(code))
@@ -1463,5 +1535,74 @@ mod tests {
             "{}",
             client.info
         );
+    }
+    #[test]
+    #[ignore = "requires pyright, typescript-language-server, TypeScript, gopls and vscode-json-language-server"]
+    fn additional_servers_follow_unsaved_edits() {
+        use SyntaxLanguage::*;
+        for (lang, file, source) in [
+            (Python, "main.py", "def answer():\n    return 42\n"),
+            (
+                Go,
+                "main.go",
+                "package main\nfunc answer() int { return 42 }\n",
+            ),
+            (Json, "data.json", r#"{"answer":42}"#),
+            (
+                JavaScript,
+                "main.js",
+                "export function answer() { return 42; }\n",
+            ),
+            (
+                Jsx,
+                "main.jsx",
+                "export function answer() { return <a/>; }\n",
+            ),
+            (
+                TypeScript,
+                "main.ts",
+                "export function answer(): number { return 42; }\n",
+            ),
+            (
+                Tsx,
+                "main.tsx",
+                "export function answer() { return <a/>; }\n",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(file);
+            std::fs::write(&path, source).unwrap();
+            if lang == Go {
+                std::fs::write(
+                    dir.path().join("go.mod"),
+                    "module example.org/fixture\n\ngo 1.22\n",
+                )
+                .unwrap();
+            }
+            let mut c = Client::start(dir.path().into(), Server::builtin(lang)).unwrap();
+            until(&mut c, |c| c.capabilities.is_some());
+            c.sync(&path, lang, buffer(source)).unwrap();
+            let updated = source.replace("answer", "unsaved");
+            c.sync(&path, lang, buffer(&updated)).unwrap();
+            let start = Instant::now();
+            loop {
+                c.ask(Feature::Outline, 0).unwrap();
+                until(&mut c, |c| c.request.is_none());
+                if c.results
+                    .iter()
+                    .any(|l| l.label.contains("unsaved") && l.path == path)
+                {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(12),
+                    "{file} {}",
+                    c.info
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+            c.close().unwrap();
+        }
     }
 }

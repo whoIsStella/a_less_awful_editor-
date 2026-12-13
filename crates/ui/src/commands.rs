@@ -212,7 +212,7 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
             ("Indent Lines", "Ctrl+]", Edit(Lines(LineCommand::Indent))),
             ("Outdent Lines", "Ctrl+[", Edit(Lines(LineCommand::Outdent))),
             (
-                "Toggle // Comment",
+                "Toggle Line Comment",
                 "Ctrl+/",
                 Edit(Lines(LineCommand::ToggleComment)),
             ),

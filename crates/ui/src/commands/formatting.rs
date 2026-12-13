@@ -6,7 +6,10 @@ use std::{fs, io::Read, path::Path, process::Command, sync::atomic::AtomicBool};
 fn program(language: SyntaxLanguage) -> PathBuf {
     let (key, default) = match language {
         SyntaxLanguage::Rust => ("ALE_RUSTFMT", "/usr/bin/rustfmt"),
-        _ => ("ALE_CLANG_FORMAT", "/usr/bin/clang-format"),
+        SyntaxLanguage::C | SyntaxLanguage::Cpp => ("ALE_CLANG_FORMAT", "/usr/bin/clang-format"),
+        SyntaxLanguage::Python => ("ALE_RUFF", "/usr/bin/ruff"),
+        SyntaxLanguage::Go => ("ALE_GOFMT", "/usr/bin/gofmt"),
+        _ => ("ALE_BIOME", "/usr/bin/biome"),
     };
     std::env::var_os(key)
         .map(PathBuf::from)
@@ -56,16 +59,42 @@ fn format_text(language: SyntaxLanguage, program: &Path, text: &str) -> Result<S
                 .args(["--edition", "2024", "--emit", "stdout", "--config-path"])
                 .arg(config);
         }
-        lang => {
+        SyntaxLanguage::Go => {
+            command.env("GOMAXPROCS", "2");
+        }
+        SyntaxLanguage::Python => {
+            command.args([
+                "format",
+                "--isolated",
+                "--no-cache",
+                "--stdin-filename",
+                "input.py",
+                "-",
+            ]);
+        }
+        SyntaxLanguage::C | SyntaxLanguage::Cpp => {
             command.args([
                 "--style=LLVM",
                 "--fail-on-incomplete-format",
-                if lang == SyntaxLanguage::C {
+                if language == SyntaxLanguage::C {
                     "--assume-filename=input.c"
                 } else {
                     "--assume-filename=input.cpp"
                 },
             ]);
+        }
+        lang => {
+            let extension = match lang {
+                SyntaxLanguage::JavaScript => "js",
+                SyntaxLanguage::Jsx => "jsx",
+                SyntaxLanguage::TypeScript => "ts",
+                SyntaxLanguage::Tsx => "tsx",
+                SyntaxLanguage::Json => "json",
+                _ => unreachable!(),
+            };
+            command
+                .env("RAYON_NUM_THREADS", "2")
+                .args(["format", &format!("--stdin-file-path=input.{extension}")]);
         }
     }
     host_tool::restrict(&mut command);
@@ -119,7 +148,8 @@ impl AppShell {
             return;
         }
         let Some(language) = self.editor.read(cx).syntax_language() else {
-            self.status = "Format Document supports C, C++ and Rust files.".into();
+            self.status =
+                "Choose a source file with a supported language before formatting.".into();
             cx.notify();
             return;
         };
@@ -194,13 +224,29 @@ mod tests {
             (SyntaxLanguage::Rust, "fn main(){let x=1;}", "let x = 1;"),
             (SyntaxLanguage::C, "int main(){return 0;}", "int main() {"),
             (SyntaxLanguage::Cpp, "class X{int x;};", "class X {"),
+            (SyntaxLanguage::Python, "answer=42", "answer = 42"),
+            (
+                SyntaxLanguage::Go,
+                "package main\r\nfunc f()int{return 42}",
+                "func f() int",
+            ),
+            (
+                SyntaxLanguage::TypeScript,
+                "const x:number=42",
+                "x: number = 42",
+            ),
+            (SyntaxLanguage::JavaScript, "const x=42", "x = 42"),
+            (SyntaxLanguage::Jsx, "const x=<a/>", "x = <a"),
+            (SyntaxLanguage::Tsx, "const x=<a/>", "x = <a"),
+            (SyntaxLanguage::Json, r#"{"x":42}"#, r#""x": 42"#),
         ] {
             let path = program(lang);
             if !path.is_file() {
                 continue;
             }
             let source = format!("\u{feff}{input}\r\n");
-            let formatted = format_text(lang, &path, &source).unwrap();
+            let formatted =
+                format_text(lang, &path, &source).unwrap_or_else(|e| panic!("{lang:?} {e}"));
             assert!(formatted.starts_with('\u{feff}'));
             assert!(formatted.ends_with("\r\n"));
             assert!(!formatted.replace("\r\n", "").contains('\n'));

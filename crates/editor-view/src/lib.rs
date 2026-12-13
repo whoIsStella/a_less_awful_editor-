@@ -155,7 +155,16 @@ impl EditorView {
         self.finish_composition();
         match command {
             EditCommand::Cursor(action) if self.gutter > 0.0 => self.buffer.add_cursor(action),
-            EditCommand::Lines(action) if self.gutter > 0.0 => self.buffer.edit_lines(action),
+            EditCommand::Lines(action) if self.gutter > 0.0 => {
+                let action = match (action, self.syntax.language) {
+                    (LineCommand::ToggleComment, Some(SyntaxLanguage::Python)) => {
+                        LineCommand::ToggleHashComment
+                    }
+                    (LineCommand::ToggleComment, Some(SyntaxLanguage::Json)) => return,
+                    _ => action,
+                };
+                self.buffer.edit_lines(action);
+            }
             EditCommand::Surround(open, close) if self.gutter > 0.0 => {
                 self.buffer.surround(open, close)
             }

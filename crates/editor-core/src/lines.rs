@@ -12,6 +12,7 @@ pub enum LineCommand {
     Indent,
     Outdent,
     ToggleComment,
+    ToggleHashComment,
 }
 
 impl EditorBuffer {
@@ -86,7 +87,7 @@ impl EditorBuffer {
                 self.replace_range(from..after, "");
                 return;
             }
-            Indent | Outdent | ToggleComment => {
+            Indent | Outdent | ToggleComment | ToggleHashComment => {
                 self.edit_prefixes(start, after, command);
                 return;
             }
@@ -159,14 +160,17 @@ impl EditorBuffer {
     fn edit_prefixes(&mut self, start: usize, after: usize, command: LineCommand) {
         use LineCommand::*;
         let block = self.text.slice(start..after);
-        let uncomment = command == ToggleComment
+        let prefix = if command == ToggleHashComment {
+            "# "
+        } else {
+            "// "
+        };
+        let marker = prefix.trim_end();
+        let uncomment = matches!(command, ToggleComment | ToggleHashComment)
             && block.lines().all(|line| {
-                let mut chars = line.chars().skip_while(|c| c.is_whitespace());
-                match chars.next() {
-                    None => true,
-                    Some('/') => chars.next() == Some('/'),
-                    _ => false,
-                }
+                let chars = line.chars().skip_while(|c| c.is_whitespace());
+                let mut prefix = chars.take(marker.len()).peekable();
+                prefix.peek().is_none() || prefix.eq(marker.chars())
             });
         let mut selection = self.selection;
         let mut result = String::new();
@@ -184,13 +188,18 @@ impl EditorBuffer {
                     line.chars().take(4).take_while(|c| *c == ' ').count(),
                     "",
                 ),
-                ToggleComment => match line.chars().position(|c| !c.is_whitespace()) {
-                    None => (0, 0, ""),
-                    Some(i) if uncomment => {
-                        (i, 2 + usize::from(line.get_char(i + 2) == Some(' ')), "")
+                ToggleComment | ToggleHashComment => {
+                    match line.chars().position(|c| !c.is_whitespace()) {
+                        None => (0, 0, ""),
+                        Some(i) if uncomment => (
+                            i,
+                            marker.len()
+                                + usize::from(line.get_char(i + marker.len()) == Some(' ')),
+                            "",
+                        ),
+                        Some(i) => (i, 0, prefix),
                     }
-                    Some(i) => (i, 0, "// "),
-                },
+                }
                 _ => unreachable!(),
             };
             let added = prefix.len(); // ASCII only
@@ -329,5 +338,21 @@ mod tests {
         b.surround('{', '}');
         b.insert("y");
         assert_eq!(text(&b), "{y}xλ");
+    }
+
+    #[test]
+    fn python_comments_preserve_spaces_and_empty_lines_across_cursors() {
+        let mut b = EditorBuffer::with_text("   one\r\n\r\n  二");
+        b.toggle_cursor(b.len_chars());
+        b.edit_lines(ToggleHashComment);
+        assert_eq!(
+            b.text_in_range(0..b.len_chars()).unwrap(),
+            "   # one\r\n\r\n  # 二"
+        );
+        b.edit_lines(ToggleHashComment);
+        assert_eq!(
+            b.text_in_range(0..b.len_chars()).unwrap(),
+            "   one\r\n\r\n  二"
+        );
     }
 }

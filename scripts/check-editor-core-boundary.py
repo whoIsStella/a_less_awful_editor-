@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail if either pure core has a direct or transitive GPUI dependency."""
+"""Fail if a portable crate has a direct or transitive GPUI dependency."""
 import json
 import subprocess
 
@@ -8,7 +8,7 @@ metadata = json.loads(subprocess.check_output(
 ))
 packages = {package["id"]: package for package in metadata["packages"]}
 nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-for core in ("ale-editor-core", "ale-systems-core"):
+for core in ("ale-editor-core", "ale-systems-core", "ale-languages"):
     root = next(key for key, package in packages.items() if package["name"] == core)
     pending = [(root, [core])]
     seen = set()

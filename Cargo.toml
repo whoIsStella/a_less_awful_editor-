@@ -4,6 +4,7 @@ members = [
     "crates/app",
     "crates/ui",
     "crates/editor-core",
+    "crates/languages",
     "crates/editor-view",
     "crates/systems-core",
 ]
