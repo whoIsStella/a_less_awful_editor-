@@ -100,6 +100,26 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
             ("Cut", "Ctrl+X", Edit(EditCommand::Cut)),
             ("Copy", "Ctrl+C", Edit(EditCommand::Copy)),
             ("Paste", "Ctrl+V", Edit(EditCommand::Paste)),
+            (
+                "Select Next Occurrence",
+                "Ctrl+D",
+                Edit(EditCommand::Cursor(ale_editor_core::AddCursor::NextMatch)),
+            ),
+            (
+                "Add Cursor Above",
+                "Ctrl+Alt+↑",
+                Edit(EditCommand::Cursor(ale_editor_core::AddCursor::Above)),
+            ),
+            (
+                "Add Cursor Below",
+                "Ctrl+Alt+↓",
+                Edit(EditCommand::Cursor(ale_editor_core::AddCursor::Below)),
+            ),
+            (
+                "Clear Extra Cursors",
+                "Esc",
+                Edit(EditCommand::Cursor(ale_editor_core::AddCursor::Clear)),
+            ),
             ("Select All", "Ctrl+A", Edit(EditCommand::SelectAll)),
             ("Find…", "Ctrl+F", Find),
             ("Search Workspace…", "Ctrl+Shift+F", FindWorkspace),

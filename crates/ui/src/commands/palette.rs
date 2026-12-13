@@ -53,7 +53,11 @@ fn matches(query: &str, text_editor: bool) -> Vec<Entry> {
                 || (!text_editor
                     && matches!(
                         command,
-                        Command::Edit(EditCommand::Lines(_) | EditCommand::Surround(..))
+                        Command::Edit(
+                            EditCommand::Cursor(_)
+                                | EditCommand::Lines(_)
+                                | EditCommand::Surround(..)
+                        )
                     ))
             {
                 continue;

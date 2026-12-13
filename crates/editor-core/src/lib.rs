@@ -6,7 +6,9 @@
 use std::{collections::VecDeque, ops::Range};
 
 mod lines;
+mod multi;
 pub use lines::LineCommand;
+pub use multi::AddCursor;
 
 use ropey::Rope;
 use unicode_segmentation::UnicodeSegmentation;
@@ -50,6 +52,7 @@ pub enum Movement {
 struct Snapshot {
     text: Rope,
     selection: Selection,
+    secondary: Vec<Selection>,
     revision: u64,
 }
 
@@ -144,6 +147,7 @@ impl TextSnapshot {
 pub struct EditorBuffer {
     text: Rope,
     selection: Selection,
+    secondary: Vec<Selection>,
     preferred_column: Option<usize>,
     undo: VecDeque<Snapshot>,
     redo: Vec<Snapshot>,
@@ -169,6 +173,7 @@ impl EditorBuffer {
         Self {
             text: Rope::from_str(text),
             selection: Selection::default(),
+            secondary: Vec::new(),
             preferred_column: None,
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -280,6 +285,7 @@ impl EditorBuffer {
     }
 
     pub fn set_selection(&mut self, anchor: usize, head: usize) {
+        self.secondary.clear();
         self.selection = Selection {
             anchor: anchor.min(self.len_chars()),
             head: head.min(self.len_chars()),
@@ -302,6 +308,10 @@ impl EditorBuffer {
     }
 
     pub fn move_cursor(&mut self, movement: Movement, extend: bool) {
+        if self.has_multiple() {
+            self.move_multiple(movement, extend);
+            return;
+        }
         let range = self.selection.range();
         let caret = self.selection.head;
         let position = self.cursor();
@@ -402,10 +412,18 @@ impl EditorBuffer {
     }
 
     pub fn insert(&mut self, text: &str) {
+        if self.has_multiple() {
+            self.apply_multiple(|_, _, _| text.to_owned());
+            return;
+        }
         self.replace_range(self.selection.range(), text);
     }
 
     pub fn backspace(&mut self) {
+        if self.has_multiple() {
+            self.delete_multiple(true);
+            return;
+        }
         let mut range = self.selection.range();
         if range.is_empty() {
             range.start = self.previous_boundary(range.start);
@@ -414,6 +432,10 @@ impl EditorBuffer {
     }
 
     pub fn delete_forward(&mut self) {
+        if self.has_multiple() {
+            self.delete_multiple(false);
+            return;
+        }
         let mut range = self.selection.range();
         if range.is_empty() {
             range.end = self.next_boundary(range.end);
@@ -536,6 +558,7 @@ impl EditorBuffer {
         Snapshot {
             text: self.text.clone(),
             selection: self.selection,
+            secondary: self.secondary.clone(),
             revision: self.revision,
         }
     }
@@ -544,6 +567,7 @@ impl EditorBuffer {
         self.revision = snapshot.revision;
         self.text = snapshot.text;
         self.selection = snapshot.selection;
+        self.secondary = snapshot.secondary;
         self.preferred_column = None;
     }
 

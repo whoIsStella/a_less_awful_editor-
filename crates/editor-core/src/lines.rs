@@ -17,7 +17,13 @@ pub enum LineCommand {
 impl EditorBuffer {
     /// Copy only the indentation to the left of the insertion point.
     pub fn newline_with_indent(&mut self) {
-        let offset = self.selection.range().start;
+        if self.has_multiple() {
+            self.apply_multiple(|b, s, _| b.indentation(s.range().start));
+            return;
+        }
+        self.insert(&self.indentation(self.selection.range().start));
+    }
+    fn indentation(&self, offset: usize) -> String {
         let start = self.line_start(self.position(offset).line);
         let mut insertion = self.newline.to_owned();
         insertion.extend(
@@ -26,7 +32,7 @@ impl EditorBuffer {
                 .chars()
                 .take_while(|c| matches!(c, ' ' | '\t')),
         );
-        self.insert(&insertion);
+        insertion
     }
 
     /// Keep the original selection inside the new pair, including its direction.

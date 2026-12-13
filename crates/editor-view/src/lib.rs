@@ -5,7 +5,7 @@ mod syntax;
 use std::ops::Range;
 pub use syntax::SyntaxLanguage;
 
-use ale_editor_core::{EditorBuffer, LineCommand, Movement, Position, TextSnapshot};
+use ale_editor_core::{AddCursor, EditorBuffer, LineCommand, Movement, Position, TextSnapshot};
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
@@ -23,6 +23,7 @@ pub enum EditCommand {
     Paste,
     SelectAll,
     Lines(LineCommand),
+    Cursor(AddCursor),
     Surround(char, char),
 }
 
@@ -77,6 +78,15 @@ impl EditorView {
             .unwrap_or_default()
     }
 
+    pub fn cursor_count(&self) -> usize {
+        self.buffer.selections().count()
+    }
+    pub fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        self.finish_composition();
+        if self.buffer.replace_range(range, text) {
+            self.changed(cx);
+        }
+    }
     pub fn selection(&self) -> ale_editor_core::Selection {
         self.buffer.selection()
     }
@@ -113,11 +123,12 @@ impl EditorView {
     pub fn edit_command(&mut self, command: EditCommand, cx: &mut Context<Self>) {
         self.finish_composition();
         match command {
+            EditCommand::Cursor(action) if self.gutter > 0.0 => self.buffer.add_cursor(action),
             EditCommand::Lines(action) if self.gutter > 0.0 => self.buffer.edit_lines(action),
             EditCommand::Surround(open, close) if self.gutter > 0.0 => {
                 self.buffer.surround(open, close)
             }
-            EditCommand::Lines(_) | EditCommand::Surround(..) => return,
+            EditCommand::Cursor(_) | EditCommand::Lines(_) | EditCommand::Surround(..) => return,
             EditCommand::Undo => {
                 self.buffer.undo();
             }
@@ -126,8 +137,8 @@ impl EditorView {
             }
             EditCommand::SelectAll => self.buffer.select_all(),
             EditCommand::Copy | EditCommand::Cut => {
-                if !self.buffer.selection().range().is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.selected_text()));
+                if self.buffer.selections().any(|s| !s.range().is_empty()) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.clipboard_text()));
                     if matches!(command, EditCommand::Cut) {
                         self.buffer.insert("");
                     }
@@ -135,7 +146,7 @@ impl EditorView {
             }
             EditCommand::Paste => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                    self.buffer.insert(&text);
+                    self.buffer.paste(&text);
                 }
             }
         }
@@ -210,6 +221,20 @@ impl EditorView {
         let modifiers = event.keystroke.modifiers;
         let command = modifiers.secondary();
         if self.gutter > 0.0 && self.marked.is_none() {
+            let cursor = match (command, modifiers.alt, modifiers.shift, key) {
+                (true, true, false, "up") => Some(AddCursor::Above),
+                (true, true, false, "down") => Some(AddCursor::Below),
+                (true, false, false, "d") => Some(AddCursor::NextMatch),
+                (false, false, false, "escape") if self.buffer.has_multiple() => {
+                    Some(AddCursor::Clear)
+                }
+                _ => None,
+            };
+            if let Some(action) = cursor {
+                self.edit_command(EditCommand::Cursor(action), cx);
+                cx.stop_propagation();
+                return;
+            }
             use LineCommand::*;
             let action = match (command, modifiers.alt, modifiers.shift, key) {
                 (false, true, false, "up") => Some(MoveUp),
@@ -264,9 +289,9 @@ impl EditorView {
                 }
                 "c" | "x" => {
                     self.finish_composition();
-                    if !self.buffer.selection().range().is_empty() {
+                    if self.buffer.selections().any(|s| !s.range().is_empty()) {
                         cx.write_to_clipboard(ClipboardItem::new_string(
-                            self.buffer.selected_text(),
+                            self.buffer.clipboard_text(),
                         ));
                         if key == "x" {
                             self.buffer.insert("");
@@ -276,7 +301,7 @@ impl EditorView {
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         self.finish_composition();
-                        self.buffer.insert(&text);
+                        self.buffer.paste(&text);
                     }
                 }
                 "z" => {
@@ -334,9 +359,13 @@ impl EditorView {
         self.focus.focus(window);
         self.finish_composition();
         if let Some(offset) = self.offset_at(event.position) {
-            self.buffer.move_to(offset, event.modifiers.shift);
+            if event.modifiers.alt && self.gutter > 0.0 {
+                self.buffer.toggle_cursor(offset);
+            } else {
+                self.buffer.move_to(offset, event.modifiers.shift);
+            }
         }
-        self.selecting = true;
+        self.selecting = !event.modifiers.alt;
         self.changed(cx);
         cx.stop_propagation();
     }
@@ -450,7 +479,11 @@ impl EntityInputHandler for EditorView {
             .map(|range| self.buffer.range_from_utf16(range))
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.buffer.selection().range());
-        self.buffer.replace_range(range, text);
+        if self.marked.is_none() && range == self.buffer.selection().range() {
+            self.buffer.insert(text);
+        } else {
+            self.buffer.replace_range(range, text);
+        }
         self.finish_composition();
         self.changed(cx);
     }
@@ -711,11 +744,12 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus, selection, marked, gutter) = {
+        let (focus, selection, selections, marked, gutter) = {
             let editor = self.editor.read(cx);
             (
                 editor.focus.clone(),
                 editor.buffer.selection(),
+                editor.buffer.selections().collect::<Vec<_>>(),
                 editor.marked.clone(),
                 editor.gutter,
             )
@@ -753,19 +787,22 @@ impl Element for EditorElement {
                             rgb(0x141a23),
                         ));
                     }
-                    if range.start <= row.end() && range.end > row.start {
-                        let x1 = row.x_for_offset(range.start.max(row.start));
-                        let mut x2 = row.x_for_offset(range.end.min(row.end()));
-                        if range.end > row.end() {
-                            x2 += px(8.0);
+                    for selected in &selections {
+                        let range = selected.range();
+                        if range.start <= row.end() && range.end > row.start {
+                            let x1 = row.x_for_offset(range.start.max(row.start));
+                            let mut x2 = row.x_for_offset(range.end.min(row.end()));
+                            if range.end > row.end() {
+                                x2 += px(8.0);
+                            }
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(x1, row.origin.y),
+                                    size(px(f32::from(x2 - x1).max(1.0)), px(LINE_HEIGHT)),
+                                ),
+                                rgb(0x273b59),
+                            ));
                         }
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(x1, row.origin.y),
-                                size(px(f32::from(x2 - x1).max(1.0)), px(LINE_HEIGHT)),
-                            ),
-                            rgb(0x273b59),
-                        ));
                     }
                     if let Err(error) = row.text.paint(row.origin, px(LINE_HEIGHT), window, cx) {
                         eprintln!("editor text paint failed: {error}");
@@ -784,17 +821,19 @@ impl Element for EditorElement {
                             rgb(0x9abcf5),
                         ));
                     }
-                    if focus.is_focused(window)
-                        && selection.head >= row.start
-                        && selection.head <= row.end()
-                    {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(row.x_for_offset(selection.head), row.origin.y + px(2.0)),
-                                size(px(2.0), px(LINE_HEIGHT - 4.0)),
-                            ),
-                            rgb(0x7aa2f7),
-                        ));
+                    for selection in &selections {
+                        if focus.is_focused(window)
+                            && selection.head >= row.start
+                            && selection.head <= row.end()
+                        {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(row.x_for_offset(selection.head), row.origin.y + px(2.0)),
+                                    size(px(2.0), px(LINE_HEIGHT - 4.0)),
+                                ),
+                                rgb(0x7aa2f7),
+                            ));
+                        }
                     }
                 }
             },
@@ -845,6 +884,22 @@ mod interaction_tests {
     use super::*;
     use gpui::{ScrollDelta, TestAppContext, TouchPhase};
 
+    #[gpui::test]
+    fn multi_caret_native_input_and_history(cx: &mut TestAppContext) {
+        let (editor, cx) = cx.add_window_view(|w, cx| {
+            let view = EditorView::new("cat cat", cx);
+            view.focus.focus(w);
+            view
+        });
+        cx.simulate_keystrokes("ctrl-d ctrl-d");
+        cx.simulate_input("犬");
+        cx.update(|_, cx| assert_eq!(editor.read(cx).text(), "犬 犬"));
+        cx.simulate_keystrokes("ctrl-z escape");
+        cx.update(|_, cx| {
+            assert_eq!(editor.read(cx).text(), "cat cat");
+            assert_eq!(editor.read(cx).cursor_count(), 1);
+        });
+    }
     #[gpui::test]
     fn scrolling_beyond_200_lines_caret_reveal_and_resize(cx: &mut TestAppContext) {
         let (editor, cx) = cx.add_window_view(|window, cx| {
