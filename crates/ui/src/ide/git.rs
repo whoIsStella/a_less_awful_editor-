@@ -237,9 +237,7 @@ impl Report {
         let mut entries = Vec::new();
         for _ in 0..100 {
             let id = commit.id();
-            let title = commit
-                .summary()
-                .unwrap_or("(untitled)")
+            let title = String::from_utf8_lossy(commit.summary_bytes().unwrap_or(b"(untitled)"))
                 .chars()
                 .take(160)
                 .collect::<String>();
@@ -299,7 +297,7 @@ fn query(root: &Path, request: Request) -> Result<Report> {
         branch: repo
             .head()
             .ok()
-            .and_then(|h| h.shorthand().map(String::from))
+            .map(|h| String::from_utf8_lossy(h.shorthand_bytes()).into_owned())
             .unwrap_or_else(|| "Unborn HEAD".into()),
         ..Default::default()
     };
