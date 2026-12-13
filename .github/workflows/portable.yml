@@ -111,7 +111,7 @@ jobs:
           export ALE_JSON_SERVER="$(node -p 'require("node:path").join(process.env.RUNNER_TEMP,"editor-tools/node_modules/vscode-langservers-extracted/bin/vscode-json-language-server")')"
           cargo test --locked -p ale-ui --lib -- --include-ignored \
             ide::extensions:: ide::peer:: commands::formatting:: persistence:: \
-            json_server_follows_unsaved_edits ide::debug::tests::python_ ide::git::
+            json_server_follows_unsaved_edits ide::debug::tests::python_ ide::debug::source_paths:: ide::git::
       - name: Check command-line entry point
         shell: bash
         run: |

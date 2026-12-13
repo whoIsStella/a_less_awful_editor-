@@ -3,6 +3,8 @@
 mod adapter;
 mod breakpoints;
 mod inspect;
+#[cfg(windows)]
+mod source_paths;
 use super::{
     peer::{Peer, executable},
     *,
@@ -90,6 +92,8 @@ struct Session {
     adapter: Adapter,
     peer: Peer,
     program: PathBuf,
+    #[cfg(windows)]
+    source_paths: source_paths::SourcePaths,
     options: LaunchOptions,
     next: u64,
     pending: HashMap<u64, Pending>,
@@ -122,6 +126,8 @@ impl Session {
         let mut session = Self {
             adapter,
             peer,
+            #[cfg(windows)]
+            source_paths: source_paths::SourcePaths::for_program(&program),
             program,
             options,
             next: 1,
@@ -188,6 +194,11 @@ impl Session {
     }
 
     fn set_points(&mut self, path: &PathBuf, points: Option<&Group>) -> Result<(), String> {
+        #[cfg(windows)]
+        if path != &self.program {
+            self.source_paths
+                .update(path, points.is_some_and(|p| !p.is_empty()));
+        }
         let requested = points
             .into_iter()
             .flat_map(|map| map.iter())
@@ -497,6 +508,8 @@ impl Debugger {
                     .take(50)
                     .filter_map(|frame| {
                         let path = frame["source"]["path"].as_str().map(PathBuf::from);
+                        #[cfg(windows)]
+                        let path = path.map(|p| session.source_paths.editor_path(p));
                         let line = frame["line"].as_u64().unwrap_or(1).max(1) as usize;
                         let label = format!(
                             "{}  {}:{line}",
