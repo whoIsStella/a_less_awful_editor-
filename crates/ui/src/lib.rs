@@ -2,6 +2,7 @@ mod commands;
 mod decompiler;
 mod documents;
 mod explorer;
+mod host_tool;
 mod multi_open;
 mod persistence;
 pub mod prompts;
@@ -61,6 +62,8 @@ actions!(
         NewDocument,
         Find,
         QuickOpen,
+        CommandPalette,
+        FormatDocument,
         FindWorkspace,
         FindNext,
         FindPrevious,
@@ -218,6 +221,22 @@ impl AppShell {
             .detach();
         }
         let commands = commands::CommandState::new(cx);
+        cx.on_blur(
+            &commands.palette.input.read(cx).focus_handle(cx),
+            window,
+            |shell, _, cx| {
+                if shell.commands.palette.visible {
+                    shell.commands.palette.visible = false;
+                    shell.commands.return_focus = None;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(&commands.palette.input, window, |this, _, _, window, cx| {
+            this.submit_palette(window, cx)
+        })
+        .detach();
         cx.subscribe_in(&commands.input, window, |this, _, _, window, cx| {
             this.run_command_input(window, cx)
         })
@@ -843,6 +862,12 @@ impl Render for AppShell {
                     .map(|target| format!("{}.c", target.site.name))
             })
             .unwrap_or_else(|| "Untitled".into());
+        let language = std::path::Path::new(&text_name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(ale_editor_view::SyntaxLanguage::from_extension);
+        self.editor
+            .update(cx, |editor, _| editor.set_syntax(language));
         let binary = self.workbench.as_ref().map(|workbench| {
             let workbench = workbench.read(cx);
             let name = workbench
@@ -907,6 +932,14 @@ impl Render for AppShell {
             })
             .collect::<Vec<_>>();
         div()
+            .on_action(
+                cx.listener(|this, _: &FormatDocument, window, cx| {
+                    this.format_document(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &CommandPalette, window, cx| this.open_palette(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &NewDocument, window, cx| {
                 if this.fresh_document(cx) {
                     this.show_editor(window, cx);
@@ -1182,6 +1215,9 @@ impl Render for AppShell {
                     )
                     .child(div().max_w(px(220.0)).min_w_0().truncate().child(location)),
             )
+            .when(self.commands.palette.visible, |root| {
+                root.child(self.palette_popup(cx))
+            })
             .when_some(self.commands.menu, |root, index| {
                 root.child(self.menu_popup(index, cx))
             })

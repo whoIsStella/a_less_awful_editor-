@@ -5,6 +5,9 @@
 
 use std::{collections::VecDeque, ops::Range};
 
+mod lines;
+pub use lines::LineCommand;
+
 use ropey::Rope;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -64,7 +67,54 @@ pub struct SearchResults {
     pub total: usize,
 }
 
+pub struct SearchHit {
+    pub range: Range<usize>,
+    pub ordinal: usize,
+    pub total: usize,
+}
+
 impl TextSnapshot {
+    /// Count every occurrence while retaining only a candidate and wrap target.
+    /// Compare byte positions and convert just the chosen match to scalar offsets.
+    pub fn navigate_literal(
+        &self,
+        query: &str,
+        selection: Range<usize>,
+        backwards: bool,
+    ) -> Option<SearchHit> {
+        if query.is_empty() {
+            return None;
+        }
+        let boundary = self
+            .text
+            .try_char_to_byte(if backwards {
+                selection.start
+            } else {
+                selection.end
+            })
+            .ok()?;
+        let mut wrap = None;
+        let mut candidate = None;
+        let mut total = 0;
+        for (byte, _) in self.text.to_string().match_indices(query) {
+            total += 1;
+            if backwards || wrap.is_none() {
+                wrap = Some((byte, total));
+            }
+            if (backwards && byte < boundary)
+                || (!backwards && candidate.is_none() && byte >= boundary)
+            {
+                candidate = Some((byte, total));
+            }
+        }
+        let (byte, ordinal) = candidate.or(wrap)?;
+        Some(SearchHit {
+            range: self.text.byte_to_char(byte)..self.text.byte_to_char(byte + query.len()),
+            ordinal,
+            total,
+        })
+    }
+
     pub fn find_literal(&self, query: &str, limit: usize) -> SearchResults {
         let mut result = SearchResults {
             ranges: Vec::new(),
@@ -203,6 +253,10 @@ impl EditorBuffer {
 
     pub fn cursor(&self) -> Position {
         self.position(self.selection.head)
+    }
+
+    pub fn len_bytes(&self) -> usize {
+        self.text.len_bytes()
     }
 
     pub fn len_chars(&self) -> usize {
@@ -736,6 +790,29 @@ mod navigation_search_tests {
         assert_eq!(snapshot.find_literal("", 10).total, 0);
         assert_eq!(snapshot.find_literal("missing", 10).total, 0);
         assert_eq!(snapshot.find_literal("\r\n", 10).ranges, vec![4..6]);
+    }
+    #[test]
+    fn navigation_crosses_storage_limit_and_wraps_in_both_directions() {
+        let snapshot = EditorBuffer::with_text(&"λ🙂".repeat(10_002)).text_snapshot();
+        let hit = snapshot
+            .navigate_literal("🙂", 19999..20000, false)
+            .unwrap();
+        assert_eq!(
+            (hit.ordinal, hit.total, hit.range),
+            (10001, 10002, 20001..20002)
+        );
+        assert_eq!(
+            snapshot.navigate_literal("🙂", 1..2, true).unwrap().ordinal,
+            10002
+        );
+        assert_eq!(
+            snapshot
+                .navigate_literal("🙂", 20003..20004, false)
+                .unwrap()
+                .ordinal,
+            1
+        );
+        assert!(snapshot.navigate_literal("", 0..0, false).is_none());
     }
     #[test]
     fn match_storage_is_bounded_without_losing_total() {

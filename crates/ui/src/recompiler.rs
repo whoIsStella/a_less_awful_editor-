@@ -1,12 +1,16 @@
 //! Trusted host C compiler, never target execution. Run on a background executor.
+#[cfg(test)]
+use crate::host_tool::wait_with_timeout;
+use crate::host_tool::{restrict, wait};
 use ale_systems_core::recompile::ReplacementSite;
+#[cfg(test)]
+use std::time::{Duration, Instant};
 use std::{
     fs,
     io::Read,
     path::Path,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
 };
 const PRELUDE: &str = "typedef unsigned char byte,uchar,undefined,undefined1,uint1;\ntypedef signed char int1;\ntypedef unsigned short ushort,undefined2,uint2;\ntypedef short int2;\ntypedef unsigned int uint,undefined4,uint4;\ntypedef int int4;\ntypedef unsigned long ulong,undefined8,uint8;\ntypedef long int8;\n";
 fn validate(source: &str) -> Result<(), String> {
@@ -125,70 +129,6 @@ pub(crate) fn compile_object(
         bytes,
         compiler_identity,
     })
-}
-fn restrict(command: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-        unsafe {
-            command.pre_exec(|| {
-                for (resource, limit) in [
-                    (libc::RLIMIT_CPU, 5),
-                    (libc::RLIMIT_AS, 1024 * 1024 * 1024),
-                    (libc::RLIMIT_FSIZE, 2 * 1024 * 1024),
-                    (libc::RLIMIT_CORE, 0),
-                    (libc::RLIMIT_NOFILE, 64),
-                ] {
-                    let bound = libc::rlimit {
-                        rlim_cur: limit,
-                        rlim_max: limit,
-                    };
-                    if libc::setrlimit(resource, &bound) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-    }
-}
-fn wait(command: &mut Command, cancel: &AtomicBool) -> Result<std::process::ExitStatus, String> {
-    wait_with_timeout(command, cancel, Duration::from_secs(10))
-}
-fn wait_with_timeout(
-    command: &mut Command,
-    cancel: &AtomicBool,
-    timeout: Duration,
-) -> Result<std::process::ExitStatus, String> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err("Compilation cancelled; no preview changed.".into());
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("Could not start /usr/bin/cc: {e}"))?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Ok(s),
-            Ok(None) if start.elapsed() < timeout && !cancel.load(Ordering::Relaxed) => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            other => {
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(if cancel.load(Ordering::Relaxed) {
-                    "Compilation cancelled; no preview changed.".into()
-                } else {
-                    format!("Compiler stopped after timeout/wait failure: {other:?}")
-                });
-            }
-        }
-    }
 }
 fn compiler_identity(dir: &Path, cancel: &AtomicBool) -> Result<String, String> {
     if cancel.load(Ordering::Relaxed) {

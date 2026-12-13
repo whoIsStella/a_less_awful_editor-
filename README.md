@@ -12,6 +12,11 @@ still ahead. They are not features you can use today.
 
 ## What works now
 
+Open a C, C++ or Rust file for incremental Tree-sitter highlighting. Use
+**Ctrl+Shift+P** to search menu commands, **Code** to edit selected lines and
+**Alt+Shift+F** to format a document with a local tool. See the
+[editing guide](docs/scratch-editor.md#code-editing) for setup and limits.
+
 Binary inspection does not execute the input. Patches stay in memory until you
 export a separate copy. Recovered code is an approximation, not original source.
 
@@ -68,6 +73,11 @@ Inspection and byte patching work without it.
 
 | Task | Control |
 | --- | --- |
+| Command palette | Ctrl+Shift+P or F1 |
+| Move / duplicate lines | Alt+↑ or ↓ / Alt+Shift+↑ or ↓ |
+| Indent / outdent lines | Ctrl+] / Ctrl+[ |
+| Toggle // comment | Ctrl+/ |
+| Format document on Linux | Alt+Shift+F |
 | Open menus | F10, arrows, Enter; Escape closes |
 | New / open text | Ctrl+N / Ctrl+O |
 | Save / Save As | Ctrl+S / Ctrl+Shift+S |
@@ -76,7 +86,7 @@ Inspection and byte patching work without it.
 | Find / next / previous | Ctrl+F / F3 / Shift+F3 |
 | Find a file by partial path | Ctrl+P |
 | Search open folder | Ctrl+Shift+F |
-| Go to Line | Ctrl+G |
+| Go to line or line:column | Ctrl+G |
 | Move / select by word | Ctrl+Left/Right / Ctrl+Shift+Left/Right |
 | Focus editor / terminal | Ctrl+Alt+E / Ctrl+Alt+T |
 | Inspect binary | Ctrl+Shift+O |
@@ -100,7 +110,7 @@ Unsaved documents are checked when closing or quitting. Reopen the same folder t
 to its document.
 
 Find is literal and case-sensitive in the active text buffer. It scans a snapshot
-in the background, counts all matches and navigates the first 10,000. Workspace Search honors ignore rules for disk files and open buffers.
+in the background and wraps through every match. Workspace Search honors ignore rules for disk files and open buffers.
 It searches open unsaved buffers in place of disk contents. Case, whole-word and regex
 options and comma-separated include/exclude globs are available. Results identify
 incomplete scans. Search stops at 50,000 files and retains up to 10,000 matches. Files larger
@@ -124,7 +134,7 @@ Changing folders does not move an existing shell. Restart uses the selected
 folder. Stop sends hangup to the shell and foreground group; detached daemons
 are outside cleanup.
 
-Syntax highlighting, language-server diagnostics, Git UI and a debugger are
+Language-server diagnostics, Git UI and a debugger are
 unfinished. Ordinary byte patches do not repair relocations, signatures or
 checksums. Function replacement has explicit format and relocation limits.
 

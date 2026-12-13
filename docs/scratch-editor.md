@@ -53,13 +53,18 @@ Ctrl+Alt+T focuses the terminal.
 
 ## Controls
 
+- Ctrl+Shift+P or F1 opens the command palette. Type a name, an abbreviation
+  like `dplblw`, or words like `code below`. Use the arrow keys or Page Up and
+  Page Down to choose a result. Enter runs it. Escape restores the original focus.
 - F10 opens the menu bar. Arrow keys navigate; Enter activates; Escape returns focus.
 - Ctrl+N creates a text buffer; Ctrl+O opens a file; Ctrl+Tab cycles text tabs.
 - Ctrl+F opens literal, case-sensitive Find in the active buffer. Enter/F3 finds the next
   match; Shift+F3 finds the previous one. Escape closes the input; F3 retains the query.
   Searches use a background snapshot; stale results cannot select another document.
-  All matches are counted; navigation is bounded to the first 10,000 matches.
-- Ctrl+G accepts a one-based line number; Enter goes there; Escape cancels.
+  Both directions wrap through every match, including matches beyond 10,000.
+- Ctrl+G accepts a line number or `line:column`, for example `42:7`. Both
+  start at one. Columns count Unicode scalar values and clamp at the line end.
+  Enter jumps and Escape cancels.
 - Ctrl+S saves; an untitled document asks for a destination.
 - Ctrl+Shift+S saves under another path. Existing destinations require explicit
   confirmation, even if the platform picker already asked.
@@ -78,6 +83,42 @@ Linux confirmations use a small GPUI dialog with wrapping, scrollable detail,
 and keyboard support. Escape cancels. Tab/Shift+Tab or Up/Down choose a button;
 Enter activates it. Cancel is selected initially. Native file pickers require
 a functioning desktop portal (see [Linux setup](../README.md#linux-setup)).
+
+## Code editing
+
+Focus the text editor to use the **Code** menu or search for these commands.
+Line commands act on the caret line or every selected line. A selection ending
+at the start of a line excludes that line. Each change takes one Undo.
+
+- Ctrl+L selects the line. Ctrl+Shift+K deletes the selected lines.
+- Alt+↑/↓ moves lines. Alt+Shift+↑/↓ duplicates them above or below.
+- Enter carries forward leading spaces and tabs up to the insertion point.
+  Tab inserts a tab at the caret or indents selected lines. Ctrl+] indents
+  by one tab. Shift+Tab or Ctrl+[ removes one leading tab or up to four spaces.
+- Ctrl+/ adds `// ` after indentation on nonblank lines. If all nonblank
+  lines already have `//`, it removes the marker and one optional space.
+- **Surround** commands wrap the selection in parentheses, brackets or braces.
+  With an empty selection the caret lands inside the pair.
+
+Tree-sitter highlights C, C++ and Rust using the file extension. Headers ending
+in `.h` use C. Recovered C also uses the C grammar. Highlighting runs in the
+background and falls back to plain text above 512 KiB, on a parse timeout or
+when the highlight budget of 50,000 spans is exhausted.
+
+### Format Document on Linux
+
+Alt+Shift+F runs a local formatter on the current buffer, including unsaved
+edits. The defaults are `/usr/bin/clang-format` with LLVM style for C and C++
+and `/usr/bin/rustfmt` with Rust 2024 defaults. The editor runs the tool in a
+temporary directory with an isolated environment. Project configuration is
+ignored. Set `ALE_CLANG_FORMAT` or `ALE_RUSTFMT` to a trusted absolute executable
+path to override a default. For rustup, launch from a shell after running
+`export ALE_RUSTFMT="$(rustup which rustfmt)"`.
+
+The input limit is 512 KiB. UTF-8 BOMs, LF or CRLF style and the presence of a
+final newline are preserved. Mixed endings and CR-only documents are skipped.
+Failed tools, timeouts and stale results leave the buffer alone. Successful
+changes stay in memory until Save.
 
 ## Saving while editing
 
@@ -131,6 +172,6 @@ request *before* shutdown. Input-method behavior may vary with your desktop.
 
 ## Editing limits
 
-No syntax highlighting, multi-cursor, soft wrapping, selection
+No multi-cursor, soft wrapping, selection
 autoscroll outside the pane, or accessibility adapter. Tab stops count scalars,
 not full Unicode display-cell widths. Selection in mixed right-to-left and left-to-right text may be inaccurate. Very long lines are shaped/scanned in full; very long lines can slow down editing. The history limit bounds entries, not retained bytes.

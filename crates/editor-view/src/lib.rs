@@ -1,9 +1,11 @@
 //! Stateful native input and viewport rendering. Text/history remain in editor-core.
 //! Filesystem operations are owned by the shell, never the input handler.
 
+mod syntax;
 use std::ops::Range;
+pub use syntax::SyntaxLanguage;
 
-use ale_editor_core::{EditorBuffer, Movement, Position, TextSnapshot};
+use ale_editor_core::{EditorBuffer, LineCommand, Movement, Position, TextSnapshot};
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
@@ -20,6 +22,8 @@ pub enum EditCommand {
     Copy,
     Paste,
     SelectAll,
+    Lines(LineCommand),
+    Surround(char, char),
 }
 
 const LINE_HEIGHT: f32 = 21.0;
@@ -31,6 +35,7 @@ impl gpui::EventEmitter<Submit> for EditorView {}
 
 pub struct EditorView {
     buffer: EditorBuffer,
+    syntax: syntax::Syntax,
     gutter: f32,
     focus: FocusHandle,
     marked: Option<Range<usize>>,
@@ -46,6 +51,7 @@ impl EditorView {
     pub fn new(text: &str, cx: &mut Context<Self>) -> Self {
         Self {
             buffer: EditorBuffer::with_text(text),
+            syntax: syntax::Syntax::default(),
             gutter: GUTTER,
             focus: cx.focus_handle(),
             marked: None,
@@ -77,6 +83,12 @@ impl EditorView {
     pub fn snapshot(&self) -> TextSnapshot {
         self.buffer.text_snapshot()
     }
+    pub fn syntax_language(&self) -> Option<SyntaxLanguage> {
+        self.syntax.language
+    }
+    pub fn len_bytes(&self) -> usize {
+        self.buffer.len_bytes()
+    }
     pub fn line_count(&self) -> usize {
         self.buffer.line_count()
     }
@@ -101,6 +113,11 @@ impl EditorView {
     pub fn edit_command(&mut self, command: EditCommand, cx: &mut Context<Self>) {
         self.finish_composition();
         match command {
+            EditCommand::Lines(action) if self.gutter > 0.0 => self.buffer.edit_lines(action),
+            EditCommand::Surround(open, close) if self.gutter > 0.0 => {
+                self.buffer.surround(open, close)
+            }
+            EditCommand::Lines(_) | EditCommand::Surround(..) => return,
             EditCommand::Undo => {
                 self.buffer.undo();
             }
@@ -164,6 +181,7 @@ impl EditorView {
     }
 
     pub fn load(&mut self, buffer: EditorBuffer, cx: &mut Context<Self>) {
+        self.reset_syntax();
         self.buffer = buffer;
         self.marked = None;
         self.rows.clear();
@@ -191,6 +209,29 @@ impl EditorView {
         let key: &str = event.keystroke.key.as_ref();
         let modifiers = event.keystroke.modifiers;
         let command = modifiers.secondary();
+        if self.gutter > 0.0 && self.marked.is_none() {
+            use LineCommand::*;
+            let action = match (command, modifiers.alt, modifiers.shift, key) {
+                (false, true, false, "up") => Some(MoveUp),
+                (false, true, false, "down") => Some(MoveDown),
+                (false, true, true, "up") => Some(DuplicateAbove),
+                (false, true, true, "down") => Some(DuplicateBelow),
+                (true, false, true, "k") => Some(Delete),
+                (true, false, false, "/") => Some(ToggleComment),
+                (true, false, false, "l") => Some(Select),
+                (true, false, false, "]") => Some(Indent),
+                (true, false, false, "[") | (false, false, true, "tab") => Some(Outdent),
+                (false, false, false, "tab") if !self.buffer.selection().range().is_empty() => {
+                    Some(Indent)
+                }
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.edit_command(EditCommand::Lines(action), cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         if modifiers.alt {
             return;
         }
@@ -259,6 +300,7 @@ impl EditorView {
                     match key {
                         "backspace" => self.buffer.backspace(),
                         "delete" => self.buffer.delete_forward(),
+                        "enter" if self.gutter > 0.0 => self.buffer.newline_with_indent(),
                         "enter" => self.buffer.insert_newline(),
                         "tab" => self.buffer.insert("\t"),
                         _ => unreachable!(),
@@ -330,6 +372,7 @@ impl Focusable for EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_syntax(cx);
         div()
             .id("scratch-editor")
             .size_full()
@@ -595,9 +638,10 @@ impl Element for EditorElement {
                     underline: None,
                     strikethrough: None,
                 };
+                let runs = editor.syntax_runs(index, &byte_offsets, run);
                 let text = window
                     .text_system()
-                    .shape_line(display.into(), font_size, &[run], None);
+                    .shape_line(display.into(), font_size, &runs, None);
                 let label = format!("{:>5}", index + 1);
                 let run = TextRun {
                     len: label.len(),
