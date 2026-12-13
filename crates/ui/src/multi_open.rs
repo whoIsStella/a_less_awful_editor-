@@ -103,18 +103,13 @@ impl AppShell {
                     if !failed && this.path.as_ref() == Some(&path) {
                         this.editor.update(cx, |editor, cx| {
                             let column = if utf16 {
-                                let mut units = 0;
-                                1 + editor
-                                    .text()
-                                    .split('\n')
-                                    .nth(line.saturating_sub(1))
-                                    .unwrap_or("")
-                                    .chars()
-                                    .take_while(|c| {
-                                        units += c.len_utf16();
-                                        units < column
-                                    })
-                                    .count()
+                                let snapshot = editor.snapshot();
+                                let row = line.saturating_sub(1);
+                                let start = snapshot.utf16_offset(row, 0).unwrap_or_default();
+                                let end = snapshot
+                                    .utf16_offset(row, column.saturating_sub(1))
+                                    .unwrap_or(start);
+                                end.saturating_sub(start) + 1
                             } else {
                                 column
                             };

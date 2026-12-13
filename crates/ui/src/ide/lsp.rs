@@ -80,40 +80,18 @@ pub(super) struct Client {
 }
 struct Document {
     uri: Url,
-    text: String,
+    snapshot: TextSnapshot,
 }
 impl Document {
     fn position(&self, offset: usize) -> Option<Value> {
-        let byte = if let Some((i, _)) = self.text.char_indices().nth(offset) {
-            i
-        } else if offset == self.text.chars().count() {
-            self.text.len()
-        } else {
-            return None;
-        };
-        let prefix = &self.text[..byte];
-        Some(json!({"line":prefix.bytes().filter(|c|*c==b'\n').count(),
-            "character":prefix.rsplit('\n').next()?.encode_utf16().count()}))
+        let (line, character) = self.snapshot.utf16_point(offset)?;
+        Some(json!({"line":line,"character":character}))
     }
     fn offset(&self, pos: &Value) -> Option<usize> {
-        let line = usize::try_from(pos["line"].as_u64()?).ok()?;
-        let column = usize::try_from(pos["character"].as_u64()?).ok()?;
-        let start = if line == 0 {
-            0
-        } else {
-            self.text.match_indices('\n').nth(line - 1)?.0 + 1
-        };
-        let row = self.text[start..].split(['\r', '\n']).next()?;
-        let mut units = 0;
-        let mut offset = self.text[..start].chars().count();
-        for c in row.chars() {
-            if units >= column {
-                break;
-            }
-            units += c.len_utf16();
-            offset += 1;
-        }
-        (units == column).then_some(offset)
+        self.snapshot.utf16_offset(
+            usize::try_from(pos["line"].as_u64()?).ok()?,
+            usize::try_from(pos["character"].as_u64()?).ok()?,
+        )
     }
     fn range(&self, r: &Value) -> Option<Range<usize>> {
         let a = self.offset(&r["start"])?;
@@ -136,7 +114,7 @@ fn prefix(text: &str, caret: usize) -> (usize, String) {
 }
 
 fn choices(doc: &Document, caret: usize, response: &Value) -> Vec<Choice> {
-    let (start, word) = prefix(&doc.text, caret);
+    let (start, word) = doc.snapshot.identifier_prefix(caret);
     let filter = word.to_lowercase();
     let mut choices = Vec::new();
     if let Some(items) = response.as_array().or_else(|| response["items"].as_array()) {
@@ -224,6 +202,12 @@ impl Client {
             )
         };
         let program = executable(key, name)?;
+        if rust
+            && let Ok(target) = program.canonicalize()
+            && target.file_stem().is_some_and(|n| n == "rustup")
+        {
+            return Err("Set ALE_RUST_ANALYZER to the absolute path from rustup which rust-analyzer (install the component first).".into());
+        }
         let uri = Url::from_directory_path(&root).map_err(|_| "Invalid workspace path")?;
         let peer = Peer::start(program, args, &root);
         peer.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
@@ -266,7 +250,15 @@ impl Client {
         self.info.clear();
         self.request = None;
     }
-    fn sync(&mut self, path: &Path, language: SyntaxLanguage, text: String) -> Result<(), String> {
+    fn sync(
+        &mut self,
+        path: &Path,
+        language: SyntaxLanguage,
+        snapshot: TextSnapshot,
+    ) -> Result<(), String> {
+        let mut bytes = Vec::new();
+        snapshot.write_to(&mut bytes).map_err(|e| e.to_string())?;
+        let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
         let uri = Url::from_file_path(path).map_err(|_| "Invalid document path")?;
         if self.document.as_ref().is_some_and(|d| d.uri != uri) {
             self.close()?;
@@ -278,7 +270,7 @@ impl Client {
             let mut change = json!({"text":text});
             let sync = &self.capabilities.as_ref().unwrap()["textDocumentSync"];
             if sync == 2 || sync["change"] == 2 {
-                change["range"] = json!({"start":{"line":0,"character":0},"end":old.position(old.text.chars().count())});
+                change["range"] = json!({"start":{"line":0,"character":0},"end":old.position(old.snapshot.end_offset())});
             }
             self.notify(
                 "textDocument/didChange",
@@ -292,7 +284,7 @@ impl Client {
             };
             self.notify("textDocument/didOpen",json!({"textDocument":{"uri":uri.as_str(),"languageId":lang,"version":self.version,"text":text}}))?;
         }
-        self.document = Some(Document { uri, text });
+        self.document = Some(Document { uri, snapshot });
         Ok(())
     }
     fn ask(&mut self, feature: Feature, caret: usize) -> Result<(), String> {
@@ -459,6 +451,13 @@ impl Drop for Client {
 }
 
 impl Language {
+    pub(super) fn shutdown(&mut self) -> impl FnOnce() + Send + 'static {
+        let mut client = self.client.take();
+        if let Some(c) = &mut client {
+            c.peer.wait_on_drop();
+        }
+        move || drop(client)
+    }
     pub(super) fn stop(&mut self, message: String) {
         *self = Self {
             message,
@@ -499,18 +498,18 @@ impl Language {
             .synced
             .as_ref()
             .is_some_and(|old| old.0 == key.0 && old.2 == key.2);
-        let text = view.text();
+        let snapshot = view.snapshot();
         let stamp = stamp(editor, cx);
         self.pending_auto = if editing
             && view.cursor_count() == 1
             && view.selection().range().is_empty()
-            && prefix(&text, stamp.caret).1.chars().count() >= 2
+            && snapshot.identifier_prefix(stamp.caret).1.chars().count() >= 2
         {
             Some((Instant::now(), stamp))
         } else {
             None
         };
-        client.sync(path, lang, text)?;
+        client.sync(path, lang, snapshot)?;
         self.synced = Some(key);
         Ok(true)
     }
@@ -545,9 +544,20 @@ impl AppShell {
             .unwrap_or_else(|| path.parent().unwrap().to_owned());
         let rust = lang == SyntaxLanguage::Rust;
         let name = if rust { "rust-analyzer" } else { "clangd" };
-        let answer=window.prompt(PromptLevel::Warning,"Start language server?",
-            Some(&format!("{name} will read {} and receive edits. Project build scripts and macros may execute. Only start it for trusted code.",root.display())),
-            &[PromptButton::Cancel("Cancel".into()),PromptButton::Other("Start".into())],cx);
+        let details = format!(
+            "{name} will read {} and receive edits. Project build scripts and macros may execute. Only start it for trusted code.",
+            root.display()
+        );
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Start language server?",
+            Some(&details),
+            &[
+                PromptButton::Cancel("Cancel".into()),
+                PromptButton::Other("Start".into()),
+            ],
+            cx,
+        );
         let folder = self.explorer_tree.root.clone();
         cx.spawn_in(window, async move |this, cx| {
             if matches!(answer.await, Ok(1)) {
@@ -677,6 +687,19 @@ impl AppShell {
         }
         cx.notify();
     }
+    pub(crate) fn diagnostic_ranges(&self, cx: &Context<Self>) -> Vec<Range<usize>> {
+        let lang = &self.ide.language;
+        if let Some(client) = &lang.client
+            && lang.synced.as_ref().is_some_and(|(id, rev, path)| {
+                *id == self.editor.entity_id()
+                    && *rev == self.editor.read(cx).content_revision()
+                    && Some(path) == self.path.as_ref()
+            })
+        {
+            return client.diagnostics.iter().map(|(r, _)| r.clone()).collect();
+        }
+        vec![]
+    }
     pub(crate) fn check_popup(&mut self, window: &Window, cx: &Context<Self>) {
         let state = &mut self.ide.language;
         if state.popup.as_ref().is_some_and(|p| {
@@ -707,6 +730,10 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.check_popup(window, cx);
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.shift || modifiers.alt || modifiers.secondary() {
+            return;
+        }
         let Some(p) = &mut self.ide.language.popup else {
             return;
         };
@@ -722,7 +749,7 @@ impl AppShell {
         cx.notify();
         cx.stop_propagation();
     }
-    pub(crate) fn completion_popup(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn completion_popup(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let Some(p) = &self.ide.language.popup else {
             return div();
         };
@@ -730,11 +757,24 @@ impl AppShell {
             .selected
             .saturating_sub(3)
             .min(p.choices.len().saturating_sub(7));
+        let size = window.viewport_size();
+        let (x, y) = self
+            .editor
+            .read(cx)
+            .caret_origin()
+            .unwrap_or((px(20.), px(52.)));
+        let width = px(340.).min(size.width);
+        let height = px(42. + p.choices.len().min(7) as f32 * 28.);
+        let top = if y + height + px(24.) < size.height {
+            y + px(23.)
+        } else {
+            (y - height).max(px(0.))
+        };
         div()
             .absolute()
-            .top(px(76.))
-            .right(px(16.))
-            .w(px(340.))
+            .top(top)
+            .left(x.min(size.width - width).max(px(0.)))
+            .w(width)
             .p_2()
             .bg(rgb(0x1b2028))
             .border_1()
@@ -856,11 +896,14 @@ impl AppShell {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+    fn buffer(text: &str) -> TextSnapshot {
+        ale_editor_core::EditorBuffer::with_text(text).text_snapshot()
+    }
     #[test]
     fn utf16_positions_reject_split_surrogates_and_invalid_edits() {
         let doc = Document {
             uri: Url::parse("file:///test.c").unwrap(),
-            text: "a\r\nλ🦀foo".into(),
+            snapshot: buffer("a\r\nλ🦀foo"),
         };
         assert_eq!(doc.position(5).unwrap(), json!({"line":1,"character":3}));
         assert_eq!(doc.offset(&json!({"line":1,"character":2})), None);
@@ -924,10 +967,10 @@ mod tests {
                 "int answer(void){return 42;}\nint main(void){return answer();}"
             };
             std::fs::write(&path, good).unwrap();
-            c.sync(&path, lang, good.into()).unwrap();
+            c.sync(&path, lang, buffer(good)).unwrap();
             if !rust {
                 let bad = "int answer(void){return 42;}\nint main(void){/*🦀*/return ans;}";
-                c.sync(&path, lang, bad.into()).unwrap();
+                c.sync(&path, lang, buffer(bad)).unwrap();
                 until(&mut c, |c| !c.diagnostics.is_empty());
                 let caret = bad.chars().count() - 2;
                 c.ask(Feature::Complete, caret).unwrap();
@@ -938,12 +981,17 @@ mod tests {
                     items,
                     c.info
                 );
-                c.sync(&path, lang, good.into()).unwrap();
+                c.sync(&path, lang, buffer(good)).unwrap();
+                c.ask(Feature::Hover, good.len() - 6).unwrap();
+                let stale = c.seq;
                 c.ask(Feature::Definition, good.len() - 6).unwrap();
+                c.handle(json!({"id":stale,"result":{"contents":"stale"}}))
+                    .unwrap();
+                assert_ne!(c.info, "stale");
                 until(&mut c, |c| c.request.is_none());
                 assert!(!c.results.is_empty(), "{}", c.info);
             } else {
-                c.sync(&path, lang, "fn main() { let y = 2; }".into())
+                c.sync(&path, lang, buffer("fn main() { let y = 2; }"))
                     .unwrap();
             }
             c.close().unwrap();

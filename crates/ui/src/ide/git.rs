@@ -10,13 +10,15 @@ pub(super) struct Git {
     root: Option<PathBuf>,
     report: Report,
     busy: bool,
+    split: bool,
+    task: Option<std::sync::Arc<()>>,
     selected: usize,
     error: String,
 }
 #[derive(Default)]
 struct Report {
     branch: String,
-    files: Vec<Change>,
+    files: Vec<std::sync::Arc<Change>>,
     limited: bool,
 }
 #[derive(Clone, PartialEq, Debug)]
@@ -172,7 +174,10 @@ fn apply(repo: &Repository, expected: &Change, hunk: Option<usize>) -> Result<()
     repo.apply(&single, ApplyLocation::Index, Some(&mut options))
 }
 
-fn refresh(root: &Path, request: Option<(Change, Option<usize>)>) -> Result<Report> {
+fn refresh(
+    root: &Path,
+    request: Option<(std::sync::Arc<Change>, Option<usize>)>,
+) -> Result<Report> {
     let repo = Repository::open(root)?;
     if repo.is_bare() {
         return Err(git2::Error::from_str("Open a Git worktree."));
@@ -198,7 +203,7 @@ fn refresh(root: &Path, request: Option<(Change, Option<usize>)>) -> Result<Repo
             }
             let file = change(&d, i, staged)?;
             bytes += file.patch.as_ref().map_or(0, Vec::len);
-            report.files.push(file);
+            report.files.push(std::sync::Arc::new(file));
         }
     }
     Ok(report)
@@ -208,7 +213,11 @@ impl AppShell {
     pub(crate) fn git_refresh(&mut self, cx: &mut Context<Self>) {
         self.run_git(None, cx);
     }
-    fn run_git(&mut self, request: Option<(Change, Option<usize>)>, cx: &mut Context<Self>) {
+    fn run_git(
+        &mut self,
+        request: Option<(std::sync::Arc<Change>, Option<usize>)>,
+        cx: &mut Context<Self>,
+    ) {
         self.panel = Panel::Git;
         self.panels_visible = true;
         cx.notify();
@@ -223,6 +232,8 @@ impl AppShell {
         if request.is_some() && state.root.as_ref() != Some(&root) {
             return;
         }
+        let task = std::sync::Arc::new(());
+        state.task = Some(task.clone());
         state.busy = true;
         state.error.clear();
         let path = root.clone();
@@ -233,6 +244,14 @@ impl AppShell {
             let result = work.await;
             let _ = this.update(cx, |s, cx| {
                 let state = &mut s.ide.git;
+                if !state
+                    .task
+                    .as_ref()
+                    .is_some_and(|id| std::sync::Arc::ptr_eq(id, &task))
+                {
+                    return;
+                }
+                state.task = None;
                 state.busy = false;
                 if s.explorer_tree.root.as_ref() == Some(&root) {
                     state.root = Some(root);
@@ -287,7 +306,21 @@ impl AppShell {
                 button("git-refresh", "Refresh")
                     .on_click(cx.listener(|s, _, _, cx| s.git_refresh(cx))),
             )
-            .child(div().flex_1().truncate().child(status));
+            .child(div().flex_1().truncate().child(status))
+            .child(
+                button(
+                    "git-split",
+                    if state.split {
+                        "Unified"
+                    } else {
+                        "Side by side"
+                    },
+                )
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.ide.git.split = !s.ide.git.split;
+                    cx.notify();
+                })),
+            );
         let mut preview = div()
             .id(("git-patch", state.selected))
             .flex_1()
@@ -305,10 +338,10 @@ impl AppShell {
             }
             if file.patch.is_some() {
                 let label = if file.staged { "Unstage" } else { "Stage" };
-                let selected = std::sync::Arc::new(file.clone());
+                let selected = file.clone();
                 let whole = selected.clone();
                 toolbar = toolbar.child(button("git-file", format!("{label} file")).on_click(
-                    cx.listener(move |s, _, _, cx| s.run_git(Some(((*whole).clone(), None)), cx)),
+                    cx.listener(move |s, _, _, cx| s.run_git(Some((whole.clone(), None)), cx)),
                 ));
                 if file.status == Delta::Renamed {
                     preview =
@@ -321,12 +354,42 @@ impl AppShell {
                             .when(file.status == Delta::Modified, |b| {
                                 b.child(button(("git-hunk", i), format!("{label} hunk")).on_click(
                                     cx.listener(move |s, _, _, cx| {
-                                        s.run_git(Some(((*selected).clone(), Some(i))), cx)
+                                        s.run_git(Some((selected.clone(), Some(i))), cx)
                                     }),
                                 ))
                             })
                             .child(hunk[0].clone()),
                     );
+                    if state.split {
+                        for (left, right) in split_lines(&hunk[1..]) {
+                            let cell = |text: &str, highlight| {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_1()
+                                    .whitespace_normal()
+                                    .bg(rgb(if highlight {
+                                        if text.starts_with('+') {
+                                            0x193328
+                                        } else {
+                                            0x3a232e
+                                        }
+                                    } else {
+                                        0x15191f
+                                    }))
+                                    .child(text.to_string())
+                            };
+                            preview = preview.child(
+                                div()
+                                    .flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .child(cell(left, left.starts_with('-')))
+                                    .child(cell(right, right.starts_with('+'))),
+                            );
+                        }
+                        continue;
+                    }
                     for line in &hunk[1..] {
                         let color = match line.as_bytes().first() {
                             Some(b'+') => 0x9ece6a,
@@ -377,6 +440,36 @@ impl AppShell {
             .child(div().flex().flex_1().min_h_0().child(files).child(preview))
     }
 }
+/// Align each contiguous edit block and keep surrounding context in sync.
+fn split_lines(lines: &[String]) -> Vec<(&str, &str)> {
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let start = i;
+        while i < lines.len() && lines[i].starts_with('-') {
+            i += 1;
+        }
+        let pivot = i;
+        while i < lines.len() && lines[i].starts_with('+') {
+            i += 1;
+        }
+        if i == start {
+            rows.push((lines[i].as_str(), lines[i].as_str()));
+            i += 1;
+            continue;
+        }
+        let before = &lines[start..pivot];
+        let after = &lines[pivot..i];
+        for j in 0..before.len().max(after.len()) {
+            rows.push((
+                before.get(j).map_or("", String::as_str),
+                after.get(j).map_or("", String::as_str),
+            ));
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +482,14 @@ mod tests {
             .unwrap();
         assert!(result.status.success(), "{:?}", result.stderr);
         String::from_utf8(result.stdout).unwrap()
+    }
+    #[test]
+    fn split_pads_unequal_replacements() {
+        let lines = ["-a", "-b", "+c", " same", "+new"].map(str::to_string);
+        assert_eq!(
+            split_lines(&lines),
+            [("-a", "+c"), ("-b", ""), (" same", " same"), ("", "+new")]
+        );
     }
     #[test]
     fn stage_reviewed_hunk_and_reverse_it_without_overwriting_worktree() {
@@ -456,5 +557,22 @@ mod tests {
             .unwrap();
         refresh(root, Some((new.clone(), None))).unwrap();
         assert!(git(root, &["diff", "--cached"]).contains("+new file"));
+        let rename = report
+            .files
+            .iter()
+            .find(|f| f.status == Delta::Renamed)
+            .unwrap();
+        refresh(root, Some((rename.clone(), None))).unwrap();
+        assert_eq!(fs::read_to_string(root.join("new")).unwrap(), "move\n");
+        assert_eq!(git(root, &["show", ":old"]), "move\n");
+        let report = refresh(root, None).unwrap();
+        let work = report
+            .files
+            .iter()
+            .find(|f| f.status == Delta::Modified)
+            .unwrap();
+        git(root, &["add", "hello world.c"]);
+        assert!(refresh(root, Some((work.clone(), None))).is_err());
+        assert_eq!(git(root, &["show", ":hello world.c"]), changed);
     }
 }

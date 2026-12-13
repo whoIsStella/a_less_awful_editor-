@@ -47,7 +47,29 @@ mod peer;
 pub(crate) use debug::DebugAction;
 pub(crate) use lsp::Feature;
 
+impl Ide {
+    pub(crate) fn reset_folder(&mut self) {
+        *self = Self {
+            polling: self.polling,
+            ..Default::default()
+        };
+    }
+}
+
 impl AppShell {
+    pub(crate) fn watch_tool_exit(cx: &mut Context<Self>) {
+        cx.on_app_quit(|s, cx| {
+            let language = s.ide.language.shutdown();
+            let debug = s.ide.debugger.shutdown();
+            let a = cx.background_executor().spawn(async move { language() });
+            let b = cx.background_executor().spawn(async move { debug() });
+            async move {
+                a.await;
+                b.await;
+            }
+        })
+        .detach();
+    }
     fn start_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ide.polling {
             return;

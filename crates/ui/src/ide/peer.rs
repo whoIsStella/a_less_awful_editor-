@@ -85,6 +85,21 @@ pub(super) struct Peer {
     outgoing: SyncSender<Value>,
     incoming: Receiver<Result<Value, String>>,
     _lifetime: mpsc::Sender<()>,
+    // Dropped after both queues and the lifetime signal have been released.
+    cleanup: Supervisor,
+}
+struct Supervisor {
+    join: Option<thread::JoinHandle<()>>,
+    wait: bool,
+}
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        if self.wait
+            && let Some(handle) = self.join.take()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 impl Peer {
     pub fn start(program: PathBuf, args: Vec<String>, directory: &Path) -> Self {
@@ -92,7 +107,7 @@ impl Peer {
         let (tx, incoming) = mpsc::sync_channel(32);
         let (keep, stop) = mpsc::channel::<()>();
         let root = directory.to_owned();
-        thread::spawn(move || {
+        let supervisor = thread::spawn(move || {
             let mut command = Command::new(&program);
             command
                 .args(args)
@@ -137,11 +152,11 @@ impl Peer {
                     stop.recv_timeout(Duration::from_millis(50))
                 {
                     // Allow queued shutdown/disconnect messages to take effect.
-                    for _ in 0..10 {
+                    for _ in 0..12 {
                         if matches!(child.try_wait(), Ok(Some(_))) {
                             return;
                         }
-                        thread::sleep(Duration::from_millis(30));
+                        thread::sleep(Duration::from_millis(5));
                     }
                     #[cfg(unix)]
                     unsafe {
@@ -160,7 +175,14 @@ impl Peer {
             outgoing,
             incoming,
             _lifetime: keep,
+            cleanup: Supervisor {
+                join: Some(supervisor),
+                wait: cfg!(test),
+            },
         }
+    }
+    pub fn wait_on_drop(&mut self) {
+        self.cleanup.wait = true;
     }
     pub fn send(&self, message: Value) -> Result<(), String> {
         self.outgoing
@@ -178,6 +200,17 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nonexistent_tool_reports_failure_and_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = Peer::start(dir.path().join("no-tool"), vec![], dir.path());
+        let error = peer
+            .incoming
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("Could not start"));
+    }
     #[test]
     fn framed_unicode_and_rejected_input() {
         let mut data = Vec::new();

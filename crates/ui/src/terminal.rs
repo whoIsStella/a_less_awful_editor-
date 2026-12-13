@@ -28,6 +28,9 @@ pub(crate) fn init_keymap(cx: &mut App) {
         [
             "ctrl-n",
             "ctrl-p",
+            "ctrl-space",
+            "ctrl-shift-h",
+            "ctrl-shift-p",
             "ctrl-shift-f",
             "ctrl-f",
             "ctrl-g",
@@ -320,7 +323,9 @@ impl Terminal {
             .session
             .as_ref()
             .is_some_and(|s| s.state.lock().unwrap().parser.screen().application_cursor());
-        let bytes = if k.modifiers.control && !k.modifiers.shift && key.len() == 1 {
+        let bytes = if k.modifiers.control && key == "space" {
+            Some(vec![0])
+        } else if k.modifiers.control && !k.modifiers.shift && key.len() == 1 {
             let byte = key.as_bytes()[0];
             Some(vec![if byte == b' ' {
                 0

@@ -138,6 +138,46 @@ impl TextSnapshot {
         result
     }
 
+    /// Zero-based UTF-16 code units on a single logical line (LSP).
+    pub fn utf16_point(&self, offset: usize) -> Option<(usize, usize)> {
+        let line = self.text.try_char_to_line(offset).ok()?;
+        let start = self.text.line_to_char(line);
+        Some((
+            line,
+            self.text.char_to_utf16_cu(offset) - self.text.char_to_utf16_cu(start),
+        ))
+    }
+    pub fn utf16_offset(&self, line: usize, column: usize) -> Option<usize> {
+        if line >= self.text.len_lines() {
+            return None;
+        }
+        let start = self.text.line_to_char(line);
+        let units = self.text.char_to_utf16_cu(start).checked_add(column)?;
+        let offset = self.text.try_utf16_cu_to_char(units).ok()?;
+        if self.text.char_to_utf16_cu(offset) != units
+            || self.text.char_to_line(offset) != line
+            || (offset > start && self.text.get_char(offset - 1) == Some('\r'))
+        {
+            return None;
+        }
+        Some(offset)
+    }
+    pub fn end_offset(&self) -> usize {
+        self.text.len_chars()
+    }
+    pub fn identifier_prefix(&self, caret: usize) -> (usize, String) {
+        let caret = caret.min(self.text.len_chars());
+        let mut chars = self.text.chars_at(caret);
+        let mut start = caret;
+        while let Some(c) = chars.prev() {
+            if !(c.is_alphanumeric() || c == '_') {
+                break;
+            }
+            start -= 1;
+        }
+        (start, self.text.slice(start..caret).to_string())
+    }
+
     pub fn write_to(&self, writer: impl std::io::Write) -> std::io::Result<()> {
         self.text.write_to(writer)
     }

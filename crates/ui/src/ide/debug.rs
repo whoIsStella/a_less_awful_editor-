@@ -167,6 +167,13 @@ impl Debugger {
         }
         Ok(())
     }
+    pub(super) fn shutdown(&mut self) -> impl FnOnce() + Send + 'static {
+        let mut session = self.session.take();
+        if let Some(s) = &mut session {
+            s.peer.wait_on_drop();
+        }
+        move || drop(session)
+    }
     pub(super) fn active(&self) -> bool {
         self.session.is_some()
     }
@@ -403,11 +410,16 @@ impl Debugger {
 impl Debugger {
     fn toggle(&mut self, path: PathBuf, line: usize) -> Result<(), String> {
         let count = self.points.values().map(BTreeMap::len).sum::<usize>();
+        if count >= 64
+            && !self
+                .points
+                .get(&path)
+                .is_some_and(|g| g.contains_key(&line))
+        {
+            return Err("At most 64 breakpoints per window.".into());
+        }
         let group = self.points.entry(path.clone()).or_default();
         if group.remove(&line).is_none() {
-            if count >= 64 {
-                return Err("At most 64 breakpoints per window.".into());
-            }
             group.insert(line, "pending".into());
         }
         if group.is_empty() {
@@ -529,27 +541,52 @@ impl AppShell {
             multiple: false,
             prompt: Some("Choose program".into()),
         });
-        cx.spawn_in(window,async move |this,cx|{
-            let path=match picker.await{
-                Ok(Ok(Some(paths))) if paths.len()==1=>paths[0].clone(),
-                Ok(Ok(None))=>return,
-                err=>{let _=this.update_in(cx,|s,_,cx|{s.ide.debugger.status=format!("Cannot select program: {err:?}");cx.notify();});return;}
+        let folder = self.explorer_tree.root.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match picker.await {
+                Ok(Ok(Some(paths))) if paths.len() == 1 => paths[0].clone(),
+                Ok(Ok(None)) => return,
+                error => {
+                    let _ = this.update_in(cx, |s, _, cx| {
+                        s.ide.debugger.status = format!("Cannot select program: {error:?}");
+                        cx.notify();
+                    });
+                    return;
+                }
             };
-            let Ok(answer)=this.update_in(cx,|_,window,cx|window.prompt(PromptLevel::Warning,
-                "Run this program with LLDB?",Some(&format!("{}\nThis runs local code with your permissions in the program's directory. Only launch a program you trust. Unsaved edits are not compiled.",path.display())),
-                &[PromptButton::Cancel("Cancel".into()),PromptButton::Other("Launch".into())],cx)) else{return;};
-            if matches!(answer.await,Ok(1)){
-                let _=this.update_in(cx,|s,w,cx|{
-                    if !s.ide.debugger.active(){
-                        match s.ide.debugger.launch(path){
-                            Ok(())=>s.start_polling(w,cx),
-                            Err(error)=>s.ide.debugger.status=error,
+            let detail = format!(
+                "{}\nThis runs local code with your permissions in the program's directory. \
+                Only launch a program you trust. Unsaved edits are not compiled.",
+                path.display()
+            );
+            let answer = this.update_in(cx, |_, window, cx| {
+                window.prompt(
+                    PromptLevel::Warning,
+                    "Run this program with LLDB?",
+                    Some(&detail),
+                    &[
+                        PromptButton::Cancel("Cancel".into()),
+                        PromptButton::Other("Launch".into()),
+                    ],
+                    cx,
+                )
+            });
+            let Ok(answer) = answer else {
+                return;
+            };
+            if matches!(answer.await, Ok(1)) {
+                let _ = this.update_in(cx, |s, w, cx| {
+                    if !s.ide.debugger.active() && s.explorer_tree.root == folder {
+                        match s.ide.debugger.launch(path) {
+                            Ok(()) => s.start_polling(w, cx),
+                            Err(error) => s.ide.debugger.status = error,
                         }
                         cx.notify();
                     }
                 });
             }
-        }).detach();
+        })
+        .detach();
     }
     pub(crate) fn debug_view(&self, cx: &mut Context<Self>) -> Div {
         use DebugAction::*;
@@ -793,5 +830,66 @@ mod tests {
         d.session.as_mut().unwrap().resume("continue").unwrap();
         until(&mut d, |d| !d.active());
         assert!(d.status.contains("10"), "{}", d.status);
+    }
+    #[test]
+    #[ignore = "requires lldb-dap and local child debugging"]
+    fn pause_running_program_and_stop_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("sleep.c");
+        let program = dir.path().join("sleeper");
+        fs::write(
+            &source,
+            "#include <unistd.h>\nint main(void) { sleep(15); return 0; }\n",
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/cc")
+                .current_dir(dir.path())
+                .args(["-g", "sleep.c", "-o", "sleeper"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut d = Debugger::default();
+        let missing = dir.path().join("missing.c");
+        d.toggle(missing.clone(), 111).unwrap();
+        d.launch(program).unwrap();
+        until(&mut d, |d| {
+            d.session
+                .as_ref()
+                .is_some_and(|s| s.phase == Phase::Running && s.pending.is_empty())
+        });
+        assert!(!d.points[&missing][&111].starts_with("verified"));
+        d.control(DebugAction::Pause).unwrap();
+        until(&mut d, |d| {
+            d.session.as_ref().is_some_and(|s| !s.frames.is_empty())
+        });
+        assert!(
+            d.session
+                .as_ref()
+                .unwrap()
+                .frames
+                .iter()
+                .any(|f| f.label.contains("main"))
+        );
+        d.control(DebugAction::Stop).unwrap();
+        assert!(d.session.is_none());
+    }
+    #[gpui::test]
+    fn breakpoint_and_watch_commands_need_no_process(cx: &mut gpui::TestAppContext) {
+        let (shell, cx) = cx.add_window_view(AppShell::new);
+        cx.update(|_, cx| shell.update(cx, |s, _| s.path = Some("/tmp/test.c".into())));
+        cx.simulate_input("answer");
+        cx.simulate_keystrokes("ctrl-a");
+        cx.dispatch_action(WatchSelection);
+        cx.dispatch_action(ToggleBreakpoint);
+        cx.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.debug_markers(), (vec![0], None));
+            assert_eq!(s.ide.debugger.watches, ["answer"]);
+            assert!(!s.ide.debugger.active());
+        });
+        cx.dispatch_action(ToggleBreakpoint);
+        cx.update(|_, cx| assert!(shell.read(cx).debug_markers().0.is_empty()));
     }
 }

@@ -199,6 +199,7 @@ impl AppShell {
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::watch_tool_exit(cx);
         let editor = cx.new(|cx| EditorView::new("", cx));
         editor.read(cx).focus_handle(cx).focus(window);
         cx.observe(&editor, |this, _, cx| {
@@ -416,7 +417,7 @@ impl AppShell {
     }
 
     fn select_folder(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.ide = Default::default();
+        self.ide.reset_folder();
         self.begin_session(path.clone(), window, cx);
         if let Some(terminal) = &self.terminal {
             terminal.update(cx, |terminal, _| {
@@ -890,10 +891,12 @@ impl Render for AppShell {
             .extension()
             .and_then(|ext| ext.to_str())
             .and_then(ale_editor_view::SyntaxLanguage::from_extension);
+        let diagnostics = self.diagnostic_ranges(cx);
         let (points, line) = self.debug_markers();
         self.editor.update(cx, |editor, _| {
             editor.set_syntax(language);
             editor.debug_markers(points, line);
+            editor.set_diagnostics(diagnostics);
         });
         let binary = self.workbench.as_ref().map(|workbench| {
             let workbench = workbench.read(cx);
@@ -1307,7 +1310,7 @@ impl Render for AppShell {
                     )
                     .child(div().max_w(px(220.0)).min_w_0().truncate().child(location)),
             )
-            .child(self.completion_popup(cx))
+            .child(self.completion_popup(window, cx))
             .when(self.commands.palette.visible, |root| {
                 root.child(self.palette_popup(cx))
             })

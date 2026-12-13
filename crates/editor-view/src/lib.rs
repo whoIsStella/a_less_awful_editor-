@@ -39,6 +39,7 @@ pub struct EditorView {
     syntax: syntax::Syntax,
     breakpoints: Vec<usize>,
     debug_line: Option<usize>,
+    diagnostics: Vec<Range<usize>>,
     gutter: f32,
     focus: FocusHandle,
     marked: Option<Range<usize>>,
@@ -57,6 +58,7 @@ impl EditorView {
             syntax: syntax::Syntax::default(),
             breakpoints: vec![],
             debug_line: None,
+            diagnostics: vec![],
             gutter: GUTTER,
             focus: cx.focus_handle(),
             marked: None,
@@ -92,6 +94,16 @@ impl EditorView {
         ((first.is_ascii_alphabetic() || first == '_')
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_'))
         .then_some(name)
+    }
+    pub fn set_diagnostics(&mut self, ranges: Vec<Range<usize>>) {
+        self.diagnostics = ranges;
+    }
+    pub fn caret_origin(&self) -> Option<(Pixels, Pixels)> {
+        let caret = self.selection().head;
+        self.rows
+            .iter()
+            .find(|row| row.start <= caret && caret <= row.end())
+            .map(|row| (row.x_for_offset(caret), row.origin.y))
     }
     pub fn debug_markers(&mut self, points: Vec<usize>, line: Option<usize>) {
         self.breakpoints = points;
@@ -774,7 +786,7 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus, selection, selections, marked, gutter) = {
+        let (focus, selection, selections, marked, gutter, diagnostics) = {
             let editor = self.editor.read(cx);
             (
                 editor.focus.clone(),
@@ -782,6 +794,7 @@ impl Element for EditorElement {
                 editor.buffer.selections().collect::<Vec<_>>(),
                 editor.marked.clone(),
                 editor.gutter,
+                editor.diagnostics.clone(),
             )
         };
         window.handle_input(
@@ -836,6 +849,22 @@ impl Element for EditorElement {
                     }
                     if let Err(error) = row.text.paint(row.origin, px(LINE_HEIGHT), window, cx) {
                         eprintln!("editor text paint failed: {error}");
+                    }
+                    for range in &diagnostics {
+                        if range.start <= row.end()
+                            && (range.end > row.start
+                                || (range.is_empty() && range.start == row.start))
+                        {
+                            let x = row.x_for_offset(range.start.max(row.start));
+                            let end = row.x_for_offset(range.end.min(row.end()));
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(x, row.origin.y + px(LINE_HEIGHT - 2.)),
+                                    size((end - x).max(px(4.)), px(1.5)),
+                                ),
+                                rgb(0xf7768e),
+                            ));
+                        }
                     }
                     if let Some(marked) = &marked
                         && marked.start <= row.end()
