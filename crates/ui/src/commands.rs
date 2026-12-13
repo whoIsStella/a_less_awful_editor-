@@ -8,6 +8,7 @@ use gpui::{FocusHandle, KeyDownEvent};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Bar {
+    BreakpointRule,
     DebugArguments,
     Rename,
     Find,
@@ -256,6 +257,11 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
                 "F9",
                 DebugTool(ide::DebugAction::Toggle),
             ),
+            (
+                "Edit Breakpoint Rule…",
+                "",
+                DebugTool(ide::DebugAction::EditBreakpoint),
+            ),
             ("Pause", "F7", DebugTool(ide::DebugAction::Pause)),
             ("Step Over", "F6", DebugTool(ide::DebugAction::Over)),
             ("Step Into", "F11", DebugTool(ide::DebugAction::Into)),
@@ -315,11 +321,12 @@ impl AppShell {
             let text = match bar {
                 Bar::Find => self.commands.find_query.clone(),
                 Bar::DebugArguments => self.debug_arguments(),
+                Bar::BreakpointRule => self.breakpoint_rule(),
                 _ => String::new(),
             };
             self.commands.input.update(cx, |input, cx| {
                 input.load(ale_editor_core::EditorBuffer::with_text(&text), cx);
-                if bar == Bar::DebugArguments {
+                if matches!(bar, Bar::DebugArguments | Bar::BreakpointRule) {
                     input.select_range(0..text.chars().count(), cx);
                 }
             });
@@ -330,6 +337,13 @@ impl AppShell {
     }
     pub(super) fn run_command_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.commands.bar {
+            Some(Bar::BreakpointRule) => {
+                if self.save_breakpoint_rule(&self.commands.input.read(cx).text(), cx) {
+                    self.commands.bar = None;
+                    self.focus_active(window, cx);
+                }
+                cx.notify();
+            }
             Some(Bar::DebugArguments) => {
                 if self.set_debug_arguments(&self.commands.input.read(cx).text()) {
                     self.commands.bar = None;
@@ -664,6 +678,7 @@ impl AppShell {
             .border_color(rgb(0x2a313c))
             .bg(rgb(0x15191f))
             .child(match bar {
+                Bar::BreakpointRule => "Breakpoint",
                 Bar::DebugArguments => "Arguments",
                 Bar::Rename => "New name",
                 Bar::Find => "Find",
@@ -676,7 +691,9 @@ impl AppShell {
                     .child(self.commands.input.clone()),
             )
             .child(div().text_size(px(11.0)).text_color(rgb(0x8590a3)).child(
-                if bar == Bar::DebugArguments {
+                if bar == Bar::BreakpointRule {
+                    "if x > 0  ·  hit 3  ·  log x = {x}  ·  blank to stop every time"
+                } else if bar == Bar::DebugArguments {
                     "Quote values with spaces · Enter to save · Esc cancel"
                 } else if bar == Bar::Rename {
                     "Enter to preview symbol rename · Esc cancel"

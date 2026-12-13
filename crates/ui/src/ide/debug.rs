@@ -1,11 +1,13 @@
 //! Explicit local LLDB and debugpy launches. Never execute the document being inspected
 //! or select a project program implicitly.
 mod adapter;
+mod breakpoints;
 use super::{
     peer::{Peer, executable},
     *,
 };
 use adapter::Adapter;
+use breakpoints::Group;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -18,6 +20,7 @@ pub(crate) enum DebugAction {
     Arguments,
     StopOnEntry,
     Toggle,
+    EditBreakpoint,
     Pause,
     Over,
     Into,
@@ -61,7 +64,8 @@ impl LaunchOptions {
 #[derive(Default)]
 pub(super) struct Debugger {
     options: LaunchOptions,
-    points: BTreeMap<PathBuf, BTreeMap<usize, String>>,
+    points: BTreeMap<PathBuf, Group>,
+    edit_target: Option<(PathBuf, usize, u64)>,
     watches: Vec<String>,
     session: Option<Session>,
     status: String,
@@ -89,6 +93,7 @@ struct Session {
     pending: HashMap<u64, Pending>,
     phase: Phase,
     configured: bool,
+    capabilities: Option<Value>,
     configuring: Option<VecDeque<PathBuf>>,
     epoch: u64,
     thread: i64,
@@ -120,6 +125,7 @@ impl Session {
             pending: HashMap::new(),
             phase: Phase::Starting,
             configured: false,
+            capabilities: None,
             configuring: None,
             epoch: 0,
             thread: 0,
@@ -151,10 +157,7 @@ impl Session {
     }
     // DAP requires the client to finish configuring breakpoints before
     // configurationDone. Keep room in the bounded writer for other requests.
-    fn configure(
-        &mut self,
-        points: &BTreeMap<PathBuf, BTreeMap<usize, String>>,
-    ) -> Result<(), String> {
+    fn configure(&mut self, points: &BTreeMap<PathBuf, Group>) -> Result<(), String> {
         let Some(mut queue) = self.configuring.take() else {
             return Ok(());
         };
@@ -180,15 +183,11 @@ impl Session {
         Ok(())
     }
 
-    fn set_points(
-        &mut self,
-        path: &PathBuf,
-        points: Option<&BTreeMap<usize, String>>,
-    ) -> Result<(), String> {
+    fn set_points(&mut self, path: &PathBuf, points: Option<&Group>) -> Result<(), String> {
         let requested = points
             .into_iter()
-            .flat_map(|map| map.keys())
-            .map(|n| json!({"line":n}))
+            .flat_map(|map| map.iter())
+            .map(|(line, bp)| bp.rule.request(*line))
             .collect::<Vec<_>>();
         self.send(
             "setBreakpoints",
@@ -250,9 +249,15 @@ impl Debugger {
         self.session = Some(Session::start(path, options, adapter_path)?);
         self.status = "Starting debugger…".into();
         self.output.clear();
-        for group in self.points.values_mut() {
+        for (path, group) in &mut self.points {
             for value in group.values_mut() {
-                *value = "pending".into();
+                value.status =
+                    if Adapter::for_target(path) == self.session.as_ref().unwrap().adapter {
+                        "pending"
+                    } else {
+                        "other adapter"
+                    }
+                    .into();
             }
         }
         Ok(())
@@ -318,7 +323,13 @@ impl Debugger {
         if let Some(event) = msg["event"].as_str() {
             match event {
                 "initialized" => {
-                    session.configuring = Some(self.points.keys().cloned().collect());
+                    session.configuring = Some(
+                        self.points
+                            .keys()
+                            .filter(|p| Adapter::for_target(p) == session.adapter)
+                            .cloned()
+                            .collect(),
+                    );
                     session.configure(&self.points)?;
                     self.status = if session.configured {
                         "Running".into()
@@ -404,6 +415,14 @@ impl Debugger {
         }
         match request.method {
             "initialize" => {
+                for (path, group) in &self.points {
+                    if Adapter::for_target(path) == session.adapter {
+                        for bp in group.values() {
+                            bp.rule.check(body)?;
+                        }
+                    }
+                }
+                session.capabilities = Some(body.clone());
                 session.send(
                     "launch",
                     session.adapter.launch(&session.program, &session.options),
@@ -426,9 +445,11 @@ impl Debugger {
                         .enumerate()
                     {
                         let line = point["line"].as_u64().unwrap_or(0) as usize;
-                        if let Some(label) = points.get_mut(&line) {
+                        if let Some(entry) = points.get_mut(&line)
+                            && entry.rule.request(line) == *point
+                        {
                             let bp = &body["breakpoints"][i];
-                            *label = if bp["verified"] == true {
+                            entry.status = if bp["verified"] == true {
                                 format!(
                                     "verified at {}",
                                     bp["line"].as_u64().unwrap_or(line as u64)
@@ -509,34 +530,6 @@ impl Debugger {
     }
 }
 impl Debugger {
-    fn toggle(&mut self, path: PathBuf, line: usize) -> Result<(), String> {
-        let count = self.points.values().map(BTreeMap::len).sum::<usize>();
-        if count >= 64
-            && !self
-                .points
-                .get(&path)
-                .is_some_and(|g| g.contains_key(&line))
-        {
-            return Err("At most 64 breakpoints per window.".into());
-        }
-        let group = self.points.entry(path.clone()).or_default();
-        if group.remove(&line).is_none() {
-            group.insert(line, "pending".into());
-        }
-        if group.is_empty() {
-            self.points.remove(&path);
-        }
-        if let Some(session) = &mut self.session {
-            if session.configured {
-                session.set_points(&path, self.points.get(&path))?;
-            } else if let Some(queue) = &mut session.configuring
-                && !queue.contains(&path)
-            {
-                queue.push_back(path);
-            }
-        }
-        Ok(())
-    }
     fn control(&mut self, action: DebugAction) -> Result<(), String> {
         use DebugAction::*;
         if action == Stop {
@@ -619,6 +612,21 @@ impl AppShell {
         cx.notify();
         let state = &mut self.ide.debugger;
         let result = match action {
+            EditBreakpoint => {
+                if self.systems_active || self.path.is_none() {
+                    state.status = "Save the source file before setting breakpoints.".into();
+                    return;
+                }
+                let view = self.editor.read(cx);
+                state.edit_target = Some((
+                    self.path.clone().unwrap(),
+                    view.cursor().line + 1,
+                    view.content_revision(),
+                ));
+                self.commands.bar = None;
+                self.open_bar(commands::Bar::BreakpointRule, window, cx);
+                return;
+            }
             Arguments => {
                 self.open_bar(commands::Bar::DebugArguments, window, cx);
                 return;
@@ -737,7 +745,7 @@ impl AppShell {
     pub(crate) fn debug_view(&self, cx: &mut Context<Self>) -> Div {
         use DebugAction::*;
         let state = &self.ide.debugger;
-        let mut tools = bar();
+        let mut tools = bar().id("debug-toolbar").overflow_x_scroll();
         for (action, label) in [
             (
                 Launch,
@@ -753,6 +761,7 @@ impl AppShell {
             (Out, "Out"),
             (Stop, "Stop"),
             (Toggle, "Breakpoint"),
+            (EditBreakpoint, "Edit rule…"),
             (Watch, "Watch selection"),
         ] {
             tools = tools.child(
@@ -773,6 +782,7 @@ impl AppShell {
             .flat_map(|(p, g)| g.iter().map(move |(line, label)| (p.clone(), *line, label)))
             .enumerate()
         {
+            let label = label.label();
             let remove = path.clone();
             points = points.child(
                 bar()
@@ -968,10 +978,7 @@ mod tests {
                 .success()
         );
         let mut d = Debugger::default();
-        d.points
-            .entry(second.clone())
-            .or_default()
-            .insert(2, "pending".into());
+        d.toggle(second.clone(), 2).unwrap();
         // Exercise the maximum number of files against the real adapter.
         for i in 0..63 {
             d.toggle(dir.path().join(format!("unused-{i}.c")), 1)
@@ -988,7 +995,7 @@ mod tests {
         let s = d.session.as_mut().unwrap();
         assert!(s.frames[1].label.contains("main"));
         assert!(
-            d.points[&second][&2].starts_with("verified"),
+            d.points[&second][&2].status.starts_with("verified"),
             "{:?}",
             d.points
         );
@@ -1043,7 +1050,7 @@ mod tests {
                     && dir.path().join("ready").exists()
             })
         });
-        assert!(!d.points[&missing][&111].starts_with("verified"));
+        assert!(!d.points[&missing][&111].status.starts_with("verified"));
         d.control(DebugAction::Pause).unwrap();
         until(&mut d, |d| {
             d.session.as_ref().is_some_and(|s| !s.frames.is_empty())
@@ -1233,5 +1240,46 @@ int main(int argc, char **argv) {
         d.control(DebugAction::Launch).unwrap();
         until(&mut d, |d| !d.active());
         assert!(d.output.contains("42"), "{} {}", d.status, d.output);
+    }
+
+    #[test]
+    #[ignore = "requires debugpy-adapter"]
+    fn python_logpoint_condition_and_hit_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("loop.py");
+        fs::write(
+            &main,
+            "for i in range(4):\n    x = i\n    y = x\n    z = y\n",
+        )
+        .unwrap();
+        let mut d = Debugger::default();
+        for (line, rule) in [(2, "log index {i}"), (3, "if i == 2"), (4, "hit 4")] {
+            d.set_rule(
+                main.clone(),
+                line,
+                Some(breakpoints::Rule::parse(rule).unwrap()),
+            )
+            .unwrap();
+        }
+        d.launch(main, LaunchOptions::default()).unwrap();
+        for (line, value) in [(3, 2), (4, 3)] {
+            until(&mut d, |d| {
+                d.session
+                    .as_ref()
+                    .is_some_and(|s| s.phase == Phase::Paused && s.pending.is_empty())
+            });
+            let s = d.session.as_mut().unwrap();
+            assert_eq!(s.frames[0].line, line);
+            assert!(
+                s.locals
+                    .iter()
+                    .any(|v| v.contains(&format!("i  =  {value}"))),
+                "{:?}",
+                s.locals
+            );
+            assert!(d.output.contains(&format!("index {value}")), "{}", d.output);
+            d.control(DebugAction::Launch).unwrap();
+        }
+        until(&mut d, |d| !d.active());
     }
 }
