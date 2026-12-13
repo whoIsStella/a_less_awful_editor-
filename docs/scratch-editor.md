@@ -44,8 +44,8 @@ If another window holds the session lock, use that window to recover the drafts.
 
 The Terminal panel provides a Linux PTY shell with interrupt, paste, resize,
 stop and restart. Open Folder only browses files: run your build command
-explicitly in the terminal. Language diagnostics, a Git client and a debugger
-remain unimplemented.
+explicitly in the terminal. See the [IDE guide](ide.md) for multiple cursors,
+completion, diagnostics, Git staging and local debugging.
 Selecting a different folder leaves the current shell in its existing working
 directory. Restart shell starts a new shell in the selected folder.
 While the terminal has focus, control keys go to the terminal. Use Ctrl+Alt+E to focus the editor before using Ctrl+S or Ctrl+Q for the document.
@@ -172,6 +172,6 @@ request *before* shutdown. Input-method behavior may vary with your desktop.
 
 ## Editing limits
 
-No multi-cursor, soft wrapping, selection
+No soft wrapping, selection
 autoscroll outside the pane, or accessibility adapter. Tab stops count scalars,
 not full Unicode display-cell widths. Selection in mixed right-to-left and left-to-right text may be inaccurate. Very long lines are shaped/scanned in full; very long lines can slow down editing. The history limit bounds entries, not retained bytes.

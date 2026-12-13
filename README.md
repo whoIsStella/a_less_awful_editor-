@@ -17,6 +17,11 @@ Open a C, C++ or Rust file for incremental Tree-sitter highlighting. Use
 **Alt+Shift+F** to format a document with a local tool. See the
 [editing guide](docs/scratch-editor.md#code-editing) for setup and limits.
 
+Use **Ctrl+D** or Alt-click to edit multiple locations. The **Language** panel
+connects to clangd or rust-analyzer. **Git** reviews and stages changes by
+file or hunk. **Debug** launches a local program through LLDB. See the
+[IDE guide](docs/ide.md) for installation, controls and safety limits.
+
 Binary inspection does not execute the input. Patches stay in memory until you
 export a separate copy. Recovered code is an approximation, not original source.
 
@@ -73,6 +78,13 @@ Inspection and byte patching work without it.
 
 | Task | Control |
 | --- | --- |
+| Select next occurrence / add caret | Ctrl+D / Alt-click |
+| Complete / hover | Ctrl+Space / Ctrl+Shift+H |
+| Definition / references / outline | F12 / Shift+F12 / Ctrl+Alt+O |
+| Review staged and working changes | View → Git Changes |
+| Toggle breakpoint / launch or continue | F9 / F5 |
+| Step over / in / out | F6 / F11 / Shift+F11 |
+| Pause / stop debugging | F7 / Shift+F5 |
 | Command palette | Ctrl+Shift+P or F1 |
 | Move / duplicate lines | Alt+↑ or ↓ / Alt+Shift+↑ or ↓ |
 | Indent / outdent lines | Ctrl+] / Ctrl+[ |
@@ -101,7 +113,7 @@ Ctrl+Shift+V pastes. Restart and Stop live in the Terminal menu.
 
 Opening a folder does not run anything. Run your build command yourself.
 
-## Limits: TODO
+## Current limits
 
 Up to 32 text documents per window, 16 MiB per input text file and 64 MiB per
 binary. Text must be regular UTF-8. Symlink paths are rejected. Saving over an
@@ -134,8 +146,9 @@ Changing folders does not move an existing shell. Restart uses the selected
 folder. Stop sends hangup to the shell and foreground group; detached daemons
 are outside cleanup.
 
-Language-server diagnostics, Git UI and a debugger are
-unfinished. Ordinary byte patches do not repair relocations, signatures or
+Language tools synchronize one active source file at a time. Git integration
+uses disk contents. Debugging requires a local executable and LLDB DAP.
+Ordinary byte patches do not repair relocations, signatures or
 checksums. Function replacement has explicit format and relocation limits.
 
 See the [text editing guide](docs/scratch-editor.md),
