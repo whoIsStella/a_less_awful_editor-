@@ -164,37 +164,52 @@ A failed or cancelled Open leaves the existing document intact. A failed or
 cancelled Save leaves its buffer, path, and saved revision intact. Errors are
 shown in the status bar and the scrollable Output panel.
 
-Saving writes a uniquely named temporary file in the destination directory,
-flushes and syncs it, checks the destination again, then installs the temporary
-file. A new destination uses create-only persistence; an existing destination
-uses atomic replacement. On Unix the parent directory is synced after install.
-A directory-sync failure explicitly reports that the file was replaced but its
-power-loss durability is uncertain, and leaves the buffer dirty.
+Saving writes a uniquely named temporary file in the destination directory.
+The editor flushes and syncs it, checks the staged bytes and file identity,
+then checks the destination again. New files use create-only persistence.
+On Unix, the editor syncs the directory after installation. If that fails,
+the status message warns that the file changed and power-loss durability is
+uncertain. The buffer stays dirty.
 
-Conflict detection compares disk bytes, modification time, and Unix identity /
-permission metadata against the version read or last saved. External changes,
-replacement, deletion, or a Save As collision require an explicit Overwrite
-choice. That choice is tied to the observed version; a subsequent change causes
-another conflict. Cancel always leaves the external file untouched.
+Conflict detection compares bytes, modification time, file identity and
+permission metadata with the version read or last saved. External changes,
+replacement, deletion or a Save As collision require an explicit Overwrite
+choice. The choice applies only to the observed version. Cancel leaves the
+external file untouched.
 
-Symbolic links, including symlink parent directories, are rejected. Read-only
-files, multiply linked files, special permission bits, and ownership/group that
-cannot be retained are rejected for overwrite. Ordinary Unix mode bits are
-preserved; new files use tempfile's restrictive permissions. On Linux, files
-with extended attributes/ACLs (or unreadable attribute lists) are rejected rather
-than silently losing metadata. Existing-file overwrite is explicitly rejected
-on other operating systems until their metadata preservation policy is implemented. Use Save As to a new regular file when a case is
-unsupported.
+### Existing files
 
-**Concurrency/durability limits:** the last comparison and replacement are not
-one compare-and-swap operation. Another writer can race between them; parent
-path components can also race. Source-file saves do not lock out other processes or protect against hostile directory mutation. Workspace recovery keeps a separate local copy of the editor session. Reads cannot
-promise a coherent snapshot against writers changing data in place while
-restoring metadata. Atomic rename/sync behavior depends on the filesystem;
-durability depends on your storage and filesystem. Process
-kill, desktop session termination, and GPUI's already-committed shutdown callback
-cannot be cancelled; the application guards its Quit action and window-close
-request *before* shutdown. Input-method behavior may vary with your desktop.
+Use Save As to a new file if the editor cannot preserve metadata. The editor
+refuses symbolic links, including parent directories, and refuses to replace
+read-only or multiply linked files.
+
+- On Linux and macOS, replacement retains ordinary Unix permissions and
+  requires matching ownership and group. Special mode bits, extended
+  attributes, ACLs and unreadable metadata prevent replacement. macOS also
+  rejects BSD flags. New files use restrictive permissions.
+- On Windows, choose a fixed local drive. The editor rejects device paths,
+  network shares, reparse points and alternate stream paths. Replacement
+  requires NTFS, ordinary attributes, no extra streams or extended attributes,
+  and matching owner, group, access permissions and integrity label. The
+  editor retains a temporary hard link to the original in a sibling
+  `.ale-recovery-*` folder. It installs the new file with a same-volume
+  rename and checks the contents, identity and access rules. If the editor
+  reports a retained copy, keep it until you have checked both versions.
+- On other platforms, choose a new destination.
+
+### Concurrency and durability
+
+Another writer can race the final comparison and replacement. A file or
+parent directory might change between checks. The editor assumes a trusted
+directory and does not lock out other writers. A reader may see a mixture
+of writes if another process changes the file in place and restores its
+metadata. Atomicity and power-loss recovery depend on the filesystem and
+storage device.
+
+The editor checks for unsaved work on Quit and window close. Forced process
+termination and desktop session shutdown can bypass those prompts. On Linux,
+[workspace recovery](#recover-workspace-drafts) can restore the most recent
+completed checkpoint.
 
 ## Editing limits
 

@@ -2,8 +2,7 @@
 
 The bottom panel has **Language**, **Git**, **Debug** and
 [**Extensions**](extensions.md) tabs. Ctrl+B shows or hides it. Ctrl+Shift+P searches commands. Ctrl+Alt+E returns keyboard focus to
-the editor. On macOS use Command for application shortcuts. The live tools
-described here have been tested on Linux.
+the editor. On macOS use Command for application shortcuts. See the [verification guide](verification.md) for platform coverage.
 
 ## Multiple cursors
 
@@ -86,7 +85,19 @@ export ALE_GOFMT="$(command -v gofmt)"
 ```
 
 The editor passes `--stdio` to the Python, web and JSON servers. Overrides
-are executable paths with no arguments. See the [formatter table](scratch-editor.md#format-document)
+are absolute paths without arguments. Windows looks for native `.exe` tools.
+For npm servers, point the override directly to the Node entry point, avoiding
+`.cmd` or PowerShell wrappers. For example, after installing
+`vscode-langservers-extracted` under `C:\tools`, use PowerShell to set
+
+```powershell
+$env:ALE_NODE = (Get-Command node.exe).Source
+$env:ALE_JSON_SERVER = 'C:\tools\node_modules\vscode-langservers-extracted\bin\vscode-json-language-server'
+```
+
+The editor starts Node with the selected script. It supports `.js`, `.mjs`
+and `.cjs` scripts and extensionless entry points on Windows or with an
+explicit `ALE_NODE`. See the [formatter table](scratch-editor.md#format-document)
 for platform settings. To add a custom language ID, filename suffix and server
 arguments, use a [local extension](extensions.md).
 

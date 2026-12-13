@@ -3,7 +3,7 @@
 A native editor and binary workbench. Source, recovered C, assembly and bytes
 belong in the same workspace. Moving between them should not lose your work.
 
-Built in Rust with GPUI. Local files, local tools, no account.
+Built in Rust with GPUI 0.3. Local files, local tools, no account.
 
 The direction is Ghidra’s depth, Zed’s speed and Emacs’s reach: a compact IDE for
 ordinary code, large refactors, hardware logic, firmware and systems work.
@@ -14,7 +14,7 @@ QEMU/KVM management and hardware design tools are still ahead.
 Open C, C++, Rust, Python, Go, JavaScript, JSX, TypeScript, TSX or JSON files
 for incremental Tree-sitter highlighting. Use **Ctrl+Shift+P** to search
 commands, **Ctrl+D** or Alt-click to edit multiple locations and **Alt+Shift+F**
-to [format the document](docs/scratch-editor.md#format-document-on-linux).
+to [format the document](docs/scratch-editor.md#format-document).
 
 The **Language** panel connects to local servers for completion, diagnostics,
 navigation and cross-file rename previews. **Git** shows history and stages
@@ -25,20 +25,21 @@ and expand a variable to inspect nested values. See the
 
 Use **View → Manage Extensions** to try the
 [example package](examples/extensions/teaching.json) or add your own
-[file types, language servers and snippets](docs/extensions.md).
+[file types, language servers, snippets and WebAssembly transforms](docs/extensions.md).
 
 Binary inspection does not execute the input. Patches stay in memory until you
 export a separate copy. Recovered code is an approximation, not original source.
 
 ## Run
 
-Requires stable Rust and the native libraries listed below. From the project folder:
+Install stable Rust and the native libraries for your platform. Run the
+following command from the project folder.
 
 ```bash
 cargo run --locked -p a-less-awful-editor
 ```
 
-Open text files, a compiler location, a binary, or a folder directly:
+You can also open text files, a compiler location, a binary or a folder directly.
 
 ```bash
 cargo run --locked -p a-less-awful-editor -- src/main.c "src/input parser.c"
@@ -61,15 +62,25 @@ Run with `--help` for usage without a graphical session. Invalid arguments
 exit with status 2. Missing files, unsupported inputs, and read failures appear
 in the window. New files start from the empty buffer and **Save As**.
 
+### macOS and Windows setup
+
+On macOS, install Xcode and its command line tools. If the Metal compiler
+is unavailable, use `cargo run --locked -p a-less-awful-editor --features gpui_platform/runtime_shaders`.
+Use Command for application shortcuts on macOS.
+
+On Windows, install the Rust MSVC toolchain, Visual Studio Build Tools
+with Desktop development with C++ and a Windows SDK. Run Cargo in a
+Developer PowerShell session.
+
 ### Linux setup
 
 On Debian/Ubuntu-derived systems:
 
 ```bash
 sudo apt-get install build-essential clang cmake libasound2-dev \
-  libfontconfig-dev libglib2.0-dev libssl-dev libvulkan1 \
+  libfontconfig-dev libfreetype-dev libglib2.0-dev libssl-dev libvulkan1 \
   libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev \
-  xdg-desktop-portal xdg-desktop-portal-gtk
+  xdg-desktop-portal xdg-desktop-portal-gtk bubblewrap
 ```
 
 Use the portal backend appropriate to your desktop. Launch from a graphical
@@ -97,7 +108,7 @@ Inspection and byte patching work without it.
 | Move / duplicate lines | Alt+↑ or ↓ / Alt+Shift+↑ or ↓ |
 | Indent / outdent lines | Ctrl+] / Ctrl+[ |
 | Toggle line comment | Ctrl+/ |
-| Format document on Linux | Alt+Shift+F |
+| Format document | Alt+Shift+F |
 | Open menus | F10, arrows, Enter; Escape closes |
 | New / open text | Ctrl+N / Ctrl+O |
 | Save / Save As | Ctrl+S / Ctrl+Shift+S |
@@ -124,9 +135,11 @@ Opening a folder does not run anything. Run your build command yourself.
 ## Current limits
 
 Up to 32 text documents per window, 16 MiB per input text file and 64 MiB per
-binary. Text must be regular UTF-8. Symlink paths are rejected. Saving over an
-existing text file is supported on Linux; other systems can Save As to a new file.
-Unsaved documents are checked when closing or quitting. Reopen the same folder to restore its text tabs and recover unsaved drafts. Tab switching pauses during file operations so a save stays attached
+binary. Text must be regular UTF-8. Symlink paths are rejected. Existing-file saves
+support ordinary Linux and macOS files and local Windows NTFS files with
+compatible permissions. Use Save As to a new file when metadata cannot be
+preserved. See the [save safeguards](docs/scratch-editor.md#existing-files).
+Unsaved documents are checked when closing or quitting. On Linux, reopen the same folder to restore its text tabs and recover unsaved drafts. Tab switching pauses during file operations so a save stays attached
 to its document.
 
 Find is literal and case-sensitive in the active text buffer. It scans a snapshot
@@ -154,8 +167,9 @@ Changing folders does not move an existing shell. Restart uses the selected
 folder. Stop sends hangup to the shell and foreground group; detached daemons
 are outside cleanup.
 
-Language tools synchronize one active source file at a time. Git integration
-uses disk contents. Debugging requires a trusted local target and adapter.
+Up to eight language servers per window synchronize matching open files
+within their approved roots, including unsaved changes up to 1 MiB per file.
+Git integration uses disk contents. Debugging requires a trusted local target and adapter.
 Ordinary byte patches do not repair relocations, signatures or
 checksums. Function replacement has explicit format and relocation limits.
 
@@ -170,14 +184,12 @@ See the [text editing guide](docs/scratch-editor.md),
 scripts/check-editor.sh
 ```
 
-This runs formatting, dependency checks, workspace tests, Clippy and
-application linking. Run `bash scripts/check-ide.sh` with the
-[local tools installed](docs/ide.md#install-local-tools) for live integration
-tests. The native decompiler acceptance test requires the separate
-[pinned worker](docs/native-roundtrip.md).
+This runs formatting, GPUI dependency checks, workspace tests, Clippy and
+application linking. The [verification guide](docs/verification.md) covers
+the live tools, native desktop tests, dependency audit, performance checks
+and pinned native decompiler suite.
 
-GitHub Actions builds the desktop app, tests editor input with GPUI and
-checks CLI startup on Linux, Windows and macOS. All three runners test the portable crates and measure
-[editor core latency](docs/performance.md). Linux also runs the workspace and
-live IDE suites. Desktop interaction, input methods and window system
-integration still need testing on the target machine.
+GitHub Actions launches native windows on Linux, Windows and macOS.
+The [portable workflow](.github/workflows/portable.yml) measures [editor core latency](docs/performance.md).
+The [Linux workflow](.github/workflows/ci.yml) also exercises the full IDE
+suite and an edit, recompile and export round trip with a disposable fixture.
