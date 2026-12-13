@@ -26,6 +26,7 @@ pub(super) struct Identity {
     key: (u32, u64),
     links: u32,
     attributes: u32,
+    created: i64,
     descriptor: Vec<u32>,
 }
 
@@ -126,6 +127,8 @@ pub(super) fn identity(file: &File) -> io::Result<Identity> {
         key: (info.dwVolumeSerialNumber, index),
         links: info.nNumberOfLinks,
         attributes: info.dwFileAttributes,
+        created: (i64::from(info.ftCreationTime.dwHighDateTime) << 32)
+            | i64::from(info.ftCreationTime.dwLowDateTime),
         descriptor: security(file)?,
     })
 }
@@ -275,37 +278,71 @@ pub(super) fn persist(
     let parent = path
         .parent()
         .ok_or_else(|| SaveError::Failed("Missing parent".into()))?;
-    let recovery = tempfile::Builder::new()
-        .prefix(".ale-recovery-")
-        .tempdir_in(parent)?;
-    let backup = recovery.path().join("original");
-    let staged = identity(temporary.as_file())?;
-    let mut tmp = temporary.into_temp_path(); // ReplaceFileW needs exclusive access.
-    let dest = wide(path);
-    let replacement = wide(&tmp);
-    let previous = wide(&backup);
-    // SAFETY: paths are terminated UTF-16. Clear tempfile's temporary flag.
-    if unsafe { SetFileAttributesW(replacement.as_ptr(), expected.identity.attributes) } == 0 {
+    // ReplaceFileW may merge inherited ACEs into the staged DACL even
+    // when both descriptors were identical. Rename the already validated
+    // file within its directory, preserving its exact security descriptor.
+    let basic = FILE_BASIC_INFO {
+        CreationTime: expected.identity.created,
+        FileAttributes: expected.identity.attributes,
+        ..Default::default()
+    };
+    // SAFETY: this handle was opened for writing. The structure and its
+    // size match FileBasicInfo. Zero timestamps other than creation are kept.
+    if unsafe {
+        SetFileInformationByHandle(
+            temporary.as_file().as_raw_handle(),
+            FileBasicInfo,
+            (&basic as *const FILE_BASIC_INFO).cast(),
+            size_of_val(&basic) as u32,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error().into());
     }
-    // Never let TempDir's destructor remove the old version after a partial
-    // move. ReplaceFileW may have already renamed the old destination.
-    let folder = recovery.keep();
-    // SAFETY: path buffers outlive the call. No flags suppress ACL merge errors.
+    temporary.as_file().sync_all()?;
+    let staged = identity(temporary.as_file())?;
+    let mut tmp = temporary.into_temp_path();
+
+    // A private recovery link pins the old file until after verification.
+    // Never allow a temporary directory destructor to erase it.
+    let folder = tempfile::Builder::new()
+        .prefix(".ale-recovery-")
+        .tempdir_in(parent)?
+        .keep();
+    let backup = folder.join("original");
+    if let Err(failure) = fs::hard_link(path, &backup) {
+        let _ = fs::remove_dir(&folder);
+        return Err(failure.into());
+    }
+    let check = || -> io::Result<()> {
+        let source = File::open(path)?;
+        let pinned = File::open(&backup)?;
+        let mut linked = expected.identity.clone();
+        linked.links += 1;
+        if identity(&source)? != linked || identity(&pinned)? != linked {
+            return Err(io::Error::other(
+                "The destination changed before replacement.",
+            ));
+        }
+        plain_data(&source)?;
+        Ok(())
+    };
+    if let Err(failure) = check() {
+        return Err(recover(&folder, &backup, path, failure));
+    }
+
+    // SAFETY: both paths are NUL-terminated and live during the call.
+    // No COPY_ALLOWED fallback. This must be a same-volume rename.
     if unsafe {
-        ReplaceFileW(
-            dest.as_ptr(),
-            replacement.as_ptr(),
-            previous.as_ptr(),
-            0,
-            null_mut(),
-            null_mut(),
+        MoveFileExW(
+            wide(&tmp).as_ptr(),
+            wide(path).as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
     } == 0
     {
         return Err(recover(&folder, &backup, path, io::Error::last_os_error()));
     }
-
     // The staging name is free now. Never remove a later file at that name.
     tmp.disable_cleanup(true);
     let retained = |reason: &str| {
@@ -320,37 +357,17 @@ pub(super) fn persist(
     let (new, _, committed) = super::read_version(path)
         .map_err(|e| retained(&e))?
         .ok_or_else(|| retained("destination unavailable"))?;
-    if old.identity.key != expected.identity.key
-        || old.bytes != expected.bytes
-        || new.identity.key != staged.key
-        || new.identity.descriptor != expected.identity.descriptor
-        || new.bytes != bytes
-    {
-        #[cfg(test)]
-        {
-            let before = &expected.identity.descriptor;
-            let after = &new.identity.descriptor;
-            let differences = before
-                .iter()
-                .zip(after)
-                .enumerate()
-                .filter(|(_, (a, b))| a != b)
-                .map(|(i, _)| i)
-                .collect::<Vec<_>>();
-            eprintln!(
-                "backup ID matches {}, backup bytes match {}, destination ID matches staged {}, destination ID matches original {}, destination bytes match {}, descriptor lengths {} -> {}, header {:08x} -> {:08x}, differing word offsets {differences:?}",
-                old.identity.key == expected.identity.key,
-                old.bytes == expected.bytes,
-                new.identity.key == staged.key,
-                new.identity.key == expected.identity.key,
-                new.bytes == bytes,
-                before.len(),
-                after.len(),
-                before[0],
-                after[0]
-            );
-        }
-        return Err(retained("file identity, permissions or contents changed"));
+    if old.identity.key != expected.identity.key || old.bytes != expected.bytes {
+        return Err(retained("original identity or contents changed"));
+    }
+    if new.identity.key != staged.key || new.bytes != bytes {
+        return Err(retained("replacement identity or contents changed"));
+    }
+    if new.identity.descriptor != expected.identity.descriptor {
+        return Err(retained("security descriptor changed"));
+    }
+    if new.identity.created != expected.identity.created {
+        return Err(retained("creation timestamp changed"));
     }
     drop(original);
     fs::remove_file(&backup).map_err(|e| retained(&e.to_string()))?;
@@ -359,7 +376,15 @@ pub(super) fn persist(
 }
 
 fn recover(folder: &Path, backup: &Path, path: &Path, failure: io::Error) -> SaveError {
-    if fs::remove_dir(folder).is_ok() {
+    // The normal failure case leaves both names linked to the original.
+    // Remove the extra link only after checking the two handles.
+    let same_file = |p: &Path| File::open(p).and_then(|f| identity(&f));
+    if let (Ok(old), Ok(pinned)) = (same_file(path), same_file(backup))
+        && old.key == pinned.key
+        && pinned.links > 1
+        && fs::remove_file(backup).is_ok()
+    {
+        let _ = fs::remove_dir(folder);
         return failure.into();
     }
     // No REPLACE_EXISTING flag. Never displace a concurrent writer.
@@ -397,6 +422,7 @@ mod tests {
         let saved = save(&path, &new, Some(&initial)).unwrap();
         assert_eq!(saved.identity.descriptor, initial.identity.descriptor);
         assert_ne!(saved.identity.key, initial.identity.key);
+        assert_eq!(saved.identity.created, initial.identity.created);
         assert_eq!(saved, load(&path).unwrap().version);
         let last = EditorBuffer::with_text("third").text_snapshot();
         save(&path, &last, Some(&saved)).unwrap();
