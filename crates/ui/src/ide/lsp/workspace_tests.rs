@@ -21,8 +21,8 @@ fn ready(root: &Path, server: Server) -> Client {
 fn switching_servers_preserves_open_unsaved_tabs_and_excludes_foreign_roots(
     cx: &mut TestAppContext,
 ) {
-    let dir = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
+    let dir = crate::persistence::fixture();
+    let outside = crate::persistence::fixture();
     let root = dir.path();
     let header = root.join("declarations.h");
     let code = root.join("main.c");
@@ -109,7 +109,7 @@ fn switching_servers_preserves_open_unsaved_tabs_and_excludes_foreign_roots(
 #[gpui::test]
 #[ignore = "requires vscode-json-language-server"]
 fn diagnostics_follow_document_versions_and_reload_identity(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::persistence::fixture();
     let path = dir.path().join("main.json");
     let other = dir.path().join("other.json");
     for file in [&path, &other] {

@@ -435,17 +435,18 @@ fn save_with_hooks(
 }
 
 #[cfg(test)]
+pub(crate) fn fixture() -> tempfile::TempDir {
+    // On macOS /var can alias /private/var. Fixtures use physical paths
+    // so the parent symlink restriction remains active under test.
+    #[cfg(target_os = "macos")]
+    return tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    #[cfg(not(target_os = "macos"))]
+    tempfile::tempdir().unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn fixture() -> tempfile::TempDir {
-        // On macOS /var can alias /private/var. Fixtures use physical paths
-        // so the parent symlink restriction remains active under test.
-        #[cfg(target_os = "macos")]
-        return tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
-        #[cfg(not(target_os = "macos"))]
-        tempfile::tempdir().unwrap()
-    }
 
     fn snapshot(text: &str) -> TextSnapshot {
         EditorBuffer::with_text(text).text_snapshot()

@@ -400,7 +400,7 @@ mod tests {
     }
     #[gpui::test]
     fn enabling_a_server_is_inert_and_cancel_does_not_start_it(cx: &mut gpui::TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let profile = serde_json::json!({
             "schema":1,"id":"custom","name":"Explicit only",
             "languages":[{"id":"special","extensions":["special"],"grammar":"go",

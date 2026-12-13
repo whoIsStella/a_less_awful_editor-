@@ -1388,7 +1388,7 @@ mod tests {
     #[ignore = "requires installed clangd and rust-analyzer"]
     fn real_servers() {
         for rust in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::persistence::fixture();
             let mut c = Client::start(
                 dir.path().into(),
                 if rust {
@@ -1477,7 +1477,7 @@ mod tests {
     #[test]
     #[ignore = "requires clangd with a local background index"]
     fn clangd_rename_tracks_declarations_and_skips_shadowed_local() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let root = dir.path();
         let source = root.join("lib.c");
         let main = root.join("main.c");
@@ -1526,7 +1526,7 @@ mod tests {
     #[test]
     #[ignore = "requires rust-analyzer, Cargo and rust-src"]
     fn rust_analyzer_renames_symbol_and_completes_unsaved_text() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let root = dir.path();
         std::fs::create_dir(root.join("src")).unwrap();
         std::fs::write(
@@ -1613,7 +1613,7 @@ mod tests {
     #[test]
     #[ignore = "requires clangd"]
     fn clangd_provides_member_completion_and_active_argument() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let path = dir.path().join("call.c");
         let text = "struct Point { int height; };\nint scale(int x, int factor);\nint main(void) { struct Point point; return scale(point.height, 3); }\n";
         std::fs::write(&path, text).unwrap();
@@ -1646,7 +1646,7 @@ mod tests {
     #[test]
     #[ignore = "requires clangd"]
     fn clangd_finds_cpp_method_implementation() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let path = dir.path().join("interface.cpp");
         let code = "struct Shape { virtual int area() = 0; };\nstruct Square : Shape { int area() override {return 4;} };\n";
         std::fs::write(&path, code).unwrap();
@@ -1672,8 +1672,8 @@ mod tests {
     #[test]
     #[ignore = "requires bubblewrap and Python 3"]
     fn manifest_server_receives_unsaved_documents() {
-        let root = tempfile::tempdir().unwrap();
-        let files = tempfile::tempdir().unwrap();
+        let root = crate::persistence::fixture();
+        let files = crate::persistence::fixture();
         let script = root.path().join("fake.py");
         std::fs::write(&script, include_str!("../../tests/fixtures/lesson_lsp.py")).unwrap();
         let manifest = json!({
@@ -1713,7 +1713,7 @@ mod tests {
     #[test]
     #[ignore = "requires vscode-json-language-server"]
     fn json_server_follows_unsaved_edits() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let file = dir.path().join("test document λ.json");
         let original = r#"{"answer":42}"#;
         std::fs::write(&file, original).unwrap();
@@ -1772,7 +1772,7 @@ mod tests {
                 "export function answer() { return <a/>; }\n",
             ),
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::persistence::fixture();
             let path = dir.path().join(file);
             std::fs::write(&path, source).unwrap();
             if lang == Go {

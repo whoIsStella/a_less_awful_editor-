@@ -1011,7 +1011,7 @@ mod tests {
     #[test]
     #[ignore = "requires a local lldb-dap and permission to debug a child"]
     fn debug_two_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let second = dir.path().join("second.c");
         let program = dir.path().join("program");
         fs::write(
@@ -1084,7 +1084,7 @@ mod tests {
     #[test]
     #[ignore = "requires lldb-dap and local child debugging"]
     fn pause_running_program_and_stop_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let source = dir.path().join("sleep.c");
         let program = dir.path().join("sleeper");
         fs::write(
@@ -1169,7 +1169,7 @@ mod tests {
     #[test]
     #[ignore = "requires lldb-dap and local child debugging"]
     fn stop_at_entry_and_forward_literal_arguments() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let program = dir.path().join("args");
         fs::write(
             dir.path().join("args.c"),
@@ -1247,7 +1247,7 @@ int main(int argc, char **argv) {
     #[test]
     #[ignore = "requires debugpy-adapter"]
     fn python_breaks_in_an_import_and_inspects_its_caller() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let main = dir.path().join("main.py");
         let helper = dir.path().join("helper.py");
         std::fs::write(
@@ -1310,7 +1310,7 @@ int main(int argc, char **argv) {
     #[test]
     #[ignore = "requires debugpy-adapter"]
     fn python_logpoint_condition_and_hit_count() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let main = dir.path().join("loop.py");
         fs::write(
             &main,
@@ -1352,7 +1352,7 @@ int main(int argc, char **argv) {
     #[test]
     #[ignore = "requires debugpy-adapter"]
     fn python_switches_threads_and_expands_nested_values() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let path = dir.path().join("threads.py");
         fs::write(&path,"import threading\nready=threading.Event()\ndone=threading.Event()\ndef work():\n    ready.set()\n    done.wait(15)\nt=threading.Thread(target=work, name='worker')\nt.start()\nready.wait()\nitem={'values':[17, 42]}\ndone.set()\nt.join()\n").unwrap();
         let mut d = Debugger::default();

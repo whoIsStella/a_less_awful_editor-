@@ -692,7 +692,7 @@ mod tests {
     }
     #[test]
     fn stage_reviewed_hunk_and_reverse_it_without_overwriting_worktree() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let root = dir.path();
         git(root, &["init"]);
         git(root, &["config", "core.autocrlf", "false"]);
@@ -778,7 +778,7 @@ mod tests {
 
     #[test]
     fn history_compares_the_selected_revision_without_touching_disk_or_index() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let root = dir.path();
         git(root, &["init"]);
         git(root, &["config", "core.autocrlf", "false"]);
@@ -832,7 +832,7 @@ mod tests {
     #[cfg(unix)]
     fn stage_file_mode_and_empty_files_without_touching_contents() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let root = dir.path();
         git(root, &["init"]);
         git(root, &["config", "core.autocrlf", "false"]);

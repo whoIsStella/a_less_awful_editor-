@@ -154,7 +154,7 @@ mod tests {
     use serde_json::json;
     #[test]
     fn checks_each_open_tabs_own_version() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let a = dir.path().join("main.c");
         let b = dir.path().join("api.h");
         let change = |path: &Path, version: u64| {
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn only_the_requested_identifier_changes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::persistence::fixture();
         let source = dir.path().join("main.c");
         std::fs::write(&source, "int original; // original\r\n").unwrap();
         let uri = Url::from_file_path(&source).unwrap();
