@@ -839,7 +839,7 @@ mod tests {
         let program = dir.path().join("sleeper");
         fs::write(
             &source,
-            "#include <unistd.h>\nint main(void) { sleep(15); return 0; }\n",
+            "#include <unistd.h>\n#include <stdio.h>\nint main(void) { fclose(fopen(\"ready\", \"w\")); sleep(15); return 0; }\n",
         )
         .unwrap();
         assert!(
@@ -855,9 +855,11 @@ mod tests {
         d.toggle(missing.clone(), 111).unwrap();
         d.launch(program).unwrap();
         until(&mut d, |d| {
-            d.session
-                .as_ref()
-                .is_some_and(|s| s.phase == Phase::Running && s.pending.is_empty())
+            d.session.as_ref().is_some_and(|s| {
+                s.phase == Phase::Running
+                    && s.pending.is_empty()
+                    && dir.path().join("ready").exists()
+            })
         });
         assert!(!d.points[&missing][&111].starts_with("verified"));
         d.control(DebugAction::Pause).unwrap();
