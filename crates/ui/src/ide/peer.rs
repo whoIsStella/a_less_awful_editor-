@@ -103,15 +103,24 @@ impl Drop for Supervisor {
 }
 impl Peer {
     pub fn start(program: PathBuf, args: Vec<String>, directory: &Path) -> Self {
+        let mut command = Command::new(&program);
+        command.args(args).current_dir(directory);
+        Self::supervise(program, command, false)
+    }
+    pub fn start_extension(
+        program: PathBuf,
+        args: Vec<String>,
+        directory: &Path,
+    ) -> Result<Self, String> {
+        let command = ale_host_tools::sandbox::extension_server(&program, &args, directory)?;
+        Ok(Self::supervise(program, command, true))
+    }
+    fn supervise(program: PathBuf, mut command: Command, isolated: bool) -> Self {
         let (outgoing, rx) = mpsc::sync_channel(16);
         let (tx, incoming) = mpsc::sync_channel(32);
         let (keep, stop) = mpsc::channel::<()>();
-        let root = directory.to_owned();
         let supervisor = thread::spawn(move || {
-            let mut command = Command::new(&program);
             command
-                .args(args)
-                .current_dir(root)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
@@ -140,7 +149,13 @@ impl Peer {
             });
             thread::spawn(move || {
                 loop {
-                    let message = read_message(&mut output);
+                    let message = read_message(&mut output).map_err(|e| {
+                        if isolated {
+                            format!("Isolated server disconnected. Check the sandbox and server runtime. {e}")
+                        } else {
+                            e
+                        }
+                    });
                     let failed = message.is_err();
                     if tx.send(message).is_err() || failed {
                         break;

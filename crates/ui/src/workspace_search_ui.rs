@@ -1427,7 +1427,7 @@ mod tests {
             root: dir.path().to_owned(),
             source: a.clone(),
             source_start: 4,
-            version: 1,
+            versions: std::collections::BTreeMap::from([(a.clone(), 1)]),
             before: "original".into(),
             after: "updated".into(),
             edit: json!({"documentChanges":[change(&a),change(&b)]}),

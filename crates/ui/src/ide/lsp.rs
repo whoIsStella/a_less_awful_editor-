@@ -1,17 +1,20 @@
-//! One explicitly started language server per window. The active text document
-//! is synchronized against its in-memory revision, independent of Save.
+//! Explicitly approved language servers. Each peer owns the versions, replies
+//! and diagnostics for all matching open tabs in its approved workspace.
+mod workspace;
 use super::{
     peer::{Peer, executable},
     *,
 };
 use ale_editor_view::SyntaxLanguage;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::{
     ops::Range,
     path::Path,
     time::{Duration, Instant},
 };
 use url::Url;
+use workspace::MAX_SERVERS;
 const MAX_SOURCE: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -66,10 +69,10 @@ struct Popup {
 #[derive(Default)]
 pub(super) struct Language {
     pub(super) client: Option<Client>,
+    background: Vec<Client>,
     message: String,
     popup: Option<Popup>,
     pending_auto: Option<(Instant, Stamp)>,
-    synced: Option<(gpui::EntityId, u64, PathBuf)>,
 }
 pub(super) struct Client {
     peer: Peer,
@@ -78,20 +81,24 @@ pub(super) struct Client {
     program: PathBuf,
     name: String,
     capabilities: Option<Value>,
-    document: Option<Document>,
+    documents: BTreeMap<PathBuf, Document>,
+    active: Option<PathBuf>,
+    catching_up: bool,
     version: u64,
     seq: u64,
     request: Option<(u64, Feature, usize, Instant)>,
     started: Instant,
     naming: Option<(String, String)>,
     rename: Option<Rename>,
-    diagnostics: Vec<(Range<usize>, String)>,
     results: Vec<Location>,
     info: String,
 }
 struct Document {
     uri: Url,
     snapshot: TextSnapshot,
+    version: u64,
+    source: Option<(gpui::EntityId, u64)>,
+    diagnostics: Vec<(Range<usize>, String)>,
 }
 impl Document {
     fn position(&self, offset: usize) -> Option<Value> {
@@ -378,8 +385,13 @@ impl Client {
         program: PathBuf,
         args: Vec<String>,
     ) -> Result<Self, String> {
+        persistence::checked_path(&root)?;
         let uri = Url::from_directory_path(&root).map_err(|_| "Invalid workspace path")?;
-        let peer = Peer::start(program.clone(), args, &root);
+        let peer = if matches!(server, Server::Extension { .. }) {
+            Peer::start_extension(program.clone(), args, &root)?
+        } else {
+            Peer::start(program.clone(), args, &root)
+        };
         peer.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
             "processId":std::process::id(),"rootUri":uri.as_str(),"workspaceFolders":[{"uri":uri.as_str(),"name":"workspace"}],
             "capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"signatureHelp":{"signatureInformation":{"parameterInformation":{"labelOffsetSupport":true},"activeParameterSupport":true}},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"publishDiagnostics":{"versionSupport":true},"completion":{"completionItem":{"snippetSupport":false}}}}
@@ -395,14 +407,15 @@ impl Client {
                 .into_owned(),
             program,
             capabilities: None,
-            document: None,
+            documents: BTreeMap::new(),
+            active: None,
+            catching_up: false,
             version: 0,
             seq: 1,
             request: None,
             started: Instant::now(),
             naming: None,
             rename: None,
-            diagnostics: vec![],
             results: vec![],
             info: "Initializing…".into(),
         })
@@ -411,43 +424,80 @@ impl Client {
         self.peer
             .send(json!({"jsonrpc":"2.0","method":method,"params":params}))
     }
-    fn close(&mut self) -> Result<(), String> {
-        if let Some(old) = self.document.take() {
+    fn close_document(&mut self, path: &Path) -> Result<(), String> {
+        if let Some(doc) = self.documents.remove(path) {
             self.notify(
                 "textDocument/didClose",
-                json!({"textDocument":{"uri":old.uri.as_str()}}),
+                json!({"textDocument":{"uri":doc.uri.as_str()}}),
             )?;
         }
-        self.invalidate();
+        if self.active.as_deref() == Some(path) {
+            self.focus(None);
+        }
+        Ok(())
+    }
+    fn close(&mut self) -> Result<(), String> {
+        while let Some(path) = self.documents.keys().next().cloned() {
+            self.close_document(&path)?;
+        }
         Ok(())
     }
     fn invalidate(&mut self) {
         self.naming = None;
         self.rename = None;
-        self.diagnostics.clear();
         self.results.clear();
         self.info.clear();
         self.request = None;
     }
+    fn focus(&mut self, path: Option<&Path>) -> bool {
+        if self.active.as_deref() == path {
+            return false;
+        }
+        self.active = path.map(Path::to_owned);
+        self.invalidate();
+        true
+    }
+    fn document(&self) -> Option<&Document> {
+        self.documents.get(self.active.as_deref()?)
+    }
+    #[cfg(test)]
     fn sync(
         &mut self,
         path: &Path,
         language: SyntaxLanguage,
         snapshot: TextSnapshot,
     ) -> Result<(), String> {
+        self.focus(Some(path));
+        self.update_document(path, language, snapshot, None)
+    }
+    fn update_document(
+        &mut self,
+        path: &Path,
+        language: SyntaxLanguage,
+        snapshot: TextSnapshot,
+        source: Option<(gpui::EntityId, u64)>,
+    ) -> Result<(), String> {
+        if !path.starts_with(&self.root) {
+            return Err("Document is outside the approved server workspace.".into());
+        }
+        if !self.documents.contains_key(path) {
+            persistence::checked_path(path)?;
+        }
         let mut bytes = Vec::new();
         snapshot.write_to(&mut bytes).map_err(|e| e.to_string())?;
         let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
         let uri = Url::from_file_path(path).map_err(|_| "Invalid document path")?;
-        if self.document.as_ref().is_some_and(|d| d.uri != uri) {
-            self.close()?;
-        }
         self.version += 1;
-        self.invalidate();
+        if self.active.as_deref() == Some(path) {
+            self.invalidate();
+        }
         let id = json!({"uri":uri.as_str(),"version":self.version});
-        if let Some(old) = &self.document {
+        if let Some(old) = self.documents.get(path) {
             let mut change = json!({"text":text});
-            let sync = &self.capabilities.as_ref().unwrap()["textDocumentSync"];
+            let sync = &self
+                .capabilities
+                .as_ref()
+                .ok_or("Server is initializing.")?["textDocumentSync"];
             if sync == 2 || sync["change"] == 2 {
                 change["range"] = json!({"start":{"line":0,"character":0},"end":old.position(old.snapshot.end_offset())});
             }
@@ -462,7 +512,16 @@ impl Client {
             };
             self.notify("textDocument/didOpen",json!({"textDocument":{"uri":uri.as_str(),"languageId":lang,"version":self.version,"text":text}}))?;
         }
-        self.document = Some(Document { uri, snapshot });
+        self.documents.insert(
+            path.to_owned(),
+            Document {
+                uri,
+                snapshot,
+                version: self.version,
+                source,
+                diagnostics: vec![],
+            },
+        );
         Ok(())
     }
     fn ask(&mut self, feature: Feature, caret: usize) -> Result<(), String> {
@@ -474,9 +533,13 @@ impl Client {
         if caps[cap].is_null() || caps[cap] == false {
             return Err(format!("{} does not support {name}.", self.name));
         }
+        if self.catching_up && feature == Feature::Rename {
+            return Err(
+                "Waiting for open documents to finish synchronizing. Try again shortly.".into(),
+            );
+        }
         let doc = self
-            .document
-            .as_ref()
+            .document()
             .ok_or("Open a matching source file inside the server workspace.")?;
         let mut params = json!({"textDocument":{"uri":doc.uri.as_str()},"position":doc.position(caret).ok_or("Invalid cursor")?});
         if feature == Feature::Rename {
@@ -511,11 +574,12 @@ impl Client {
                 };
                 self.peer.send(reply)?;
             } else if method == "textDocument/publishDiagnostics"
-                && let Some(doc) = &self.document
-                && params["uri"] == doc.uri.as_str()
-                && (params["version"].is_null() || params["version"] == self.version)
+                && let Some(uri) = params["uri"].as_str()
+                && let Some(path) = Url::parse(uri).ok().and_then(|url| url.to_file_path().ok())
+                && let Some(doc) = self.documents.get_mut(&path)
+                && (params["version"].is_null() || params["version"] == doc.version)
             {
-                self.diagnostics = params["diagnostics"]
+                doc.diagnostics = params["diagnostics"]
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -562,7 +626,11 @@ impl Client {
             && msg["id"] == id
         {
             self.request = None;
-            let Some(doc) = &self.document else {
+            let Some(doc) = self
+                .active
+                .as_ref()
+                .and_then(|path| self.documents.get(path))
+            else {
                 return Ok(None);
             };
             if let Some(error) = msg["error"]["message"].as_str() {
@@ -608,7 +676,11 @@ impl Client {
                             root: self.root.clone(),
                             source: doc.uri.to_file_path().map_err(|_| "Invalid source path")?,
                             source_start: caret,
-                            version: self.version,
+                            versions: self
+                                .documents
+                                .iter()
+                                .map(|(p, d)| (p.clone(), d.version))
+                                .collect(),
                             before,
                             after,
                             edit: result.clone(),
@@ -664,76 +736,6 @@ impl Drop for Client {
     }
 }
 
-impl Language {
-    pub(super) fn shutdown(&mut self) -> impl FnOnce() + Send + 'static {
-        let mut client = self.client.take();
-        if let Some(c) = &mut client {
-            c.peer.wait_on_drop();
-        }
-        move || drop(client)
-    }
-    pub(super) fn stop(&mut self, message: String) {
-        *self = Self {
-            message,
-            ..Default::default()
-        };
-    }
-    fn sync(
-        &mut self,
-        editor: &Entity<EditorView>,
-        path: Option<&Path>,
-        extensions: &Extensions,
-        cx: &Context<AppShell>,
-    ) -> Result<bool, String> {
-        let Some(client) = &mut self.client else {
-            return Ok(false);
-        };
-        if client.capabilities.is_none() {
-            return Ok(false);
-        }
-        let view = editor.read(cx);
-        let compatible = path.zip(view.syntax_language()).filter(|(p, lang)| {
-            let matches = match (extensions.profile(p), &client.server) {
-                (Some(profile), Server::Extension { id, tool }) => {
-                    profile.id == *id && profile.server.as_ref() == Some(tool)
-                }
-                (None, server) => Server::builtin(*lang) == *server,
-                _ => false,
-            };
-            p.starts_with(&client.root) && matches && view.len_bytes() <= MAX_SOURCE
-        });
-        let Some((path, lang)) = compatible else {
-            if self.synced.take().is_some() {
-                client.close()?;
-                self.pending_auto = None;
-                return Ok(true);
-            }
-            return Ok(false);
-        };
-        let key = (editor.entity_id(), view.content_revision(), path.to_owned());
-        if self.synced.as_ref() == Some(&key) {
-            return Ok(false);
-        }
-        let editing = self
-            .synced
-            .as_ref()
-            .is_some_and(|old| old.0 == key.0 && old.2 == key.2);
-        let snapshot = view.snapshot();
-        let stamp = stamp(editor, cx);
-        self.pending_auto = if editing
-            && view.cursor_count() == 1
-            && view.selection().range().is_empty()
-            && suggest_after(&snapshot, stamp.caret)
-        {
-            Some((Instant::now(), stamp))
-        } else {
-            None
-        };
-        client.sync(path, lang, snapshot)?;
-        self.synced = Some(key);
-        Ok(true)
-    }
-}
 fn stamp(editor: &Entity<EditorView>, cx: &Context<AppShell>) -> Stamp {
     let view = editor.read(cx);
     Stamp {
@@ -763,16 +765,15 @@ impl AppShell {
                 return Err("Enter a valid identifier.".into());
             }
             let caret = view.selection().head;
+            self.sync_language(cx)?;
             let state = &mut self.ide.language;
-            state.sync(&self.editor, self.path.as_deref(), &self.extensions, cx)?;
             state.pending_auto = None;
             let client = state
                 .client
                 .as_mut()
                 .ok_or("Start a language server before renaming.")?;
             let doc = client
-                .document
-                .as_ref()
+                .document()
                 .ok_or("Wait for a matching language server.")?;
             let (start, mut before) = doc.snapshot.identifier_prefix(caret);
             before.extend(
@@ -797,6 +798,10 @@ impl AppShell {
         cx.notify();
     }
     pub(super) fn stop_extension_server(&mut self) {
+        self.ide
+            .language
+            .background
+            .retain(|c| !matches!(c.server, Server::Extension { .. }));
         if self
             .ide
             .language
@@ -814,33 +819,29 @@ impl AppShell {
         self.panel = Panel::Language;
         self.panels_visible = true;
         cx.notify();
-        let Some((path, lang)) = self
-            .path
-            .as_ref()
-            .zip(self.editor.read(cx).syntax_language())
-        else {
+        let Some(tab) = self.active_language_tab().filter(|_| !self.systems_active) else {
             self.ide.language.message = "Open a supported source file first.".into();
             return;
         };
-        let root = self
-            .explorer_tree
-            .root
-            .clone()
-            .filter(|root| path.starts_with(root))
-            .unwrap_or_else(|| path.parent().unwrap().to_owned());
+        if !self.ide.language.can_start(&tab) {
+            self.ide.language.message = format!(
+                "Up to {MAX_SERVERS} servers can run per window. Stop one to start another."
+            );
+            return;
+        }
+        if let Err(error) = persistence::checked_path(tab.path) {
+            self.ide.language.message = error;
+            return;
+        }
+        let path = tab.path.to_owned();
+        let root = tab.root.to_owned();
         let generation = self.extensions.generation;
-        let server = if let Some(profile) = self.extensions.profile(path) {
-            let Some(tool) = &profile.server else {
-                self.ide.language.message =
-                    format!("{} provides syntax only. No server configured.", profile.id);
+        let server = match tab.server() {
+            Ok(server) => server,
+            Err(error) => {
+                self.ide.language.message = error;
                 return;
-            };
-            Server::Extension {
-                id: profile.id.clone(),
-                tool: tool.clone(),
             }
-        } else {
-            Server::builtin(lang)
         };
         let (program, args) = match server.resolve() {
             Ok(launch) => launch,
@@ -849,8 +850,13 @@ impl AppShell {
                 return;
             }
         };
+        let trust = if matches!(server, Server::Extension { .. }) {
+            "The server runs in a sandbox with read-only access to this workspace and system runtime, and no network. If isolation is unavailable, launch fails. Only start trusted extension servers."
+        } else {
+            "It can run project build scripts or macros with your permissions. Only start a trusted server for trusted code."
+        };
         let details = format!(
-            "Run {} {} for {}? It receives edits and may run project build scripts or macros. Only start a trusted server for trusted code.",
+            "Run {} {} for {}? It receives all matching open files and unsaved edits in this folder. {trust}",
             program.display(),
             shell_words::join(&args),
             root.display()
@@ -869,13 +875,19 @@ impl AppShell {
         cx.spawn_in(window, async move |this, cx| {
             if matches!(answer.await, Ok(1)) {
                 let _ = this.update_in(cx, |s, window, cx| {
-                    if s.explorer_tree.root != folder || s.extensions.generation != generation {
+                    if s.explorer_tree.root != folder
+                        || s.extensions.generation != generation
+                        || s.systems_active
+                        || s.path.as_ref() != Some(&path)
+                        || !s
+                            .active_language_tab()
+                            .is_some_and(|tab| s.ide.language.can_start(&tab))
+                    {
                         return;
                     }
-                    s.ide.language = Language::default();
                     match Client::connect(root, server, program, args) {
                         Ok(client) => {
-                            s.ide.language.client = Some(client);
+                            s.ide.language.install(client);
                             s.start_polling(window, cx);
                         }
                         Err(error) => s.ide.language.message = error,
@@ -891,14 +903,11 @@ impl AppShell {
         window: &Window,
         cx: &Context<Self>,
     ) -> Result<bool, String> {
+        let mut changed = self.sync_language(cx)?;
         let state = &mut self.ide.language;
-        let mut changed = state.sync(&self.editor, self.path.as_deref(), &self.extensions, cx)?;
         let Some(client) = &mut state.client else {
-            return Ok(false);
+            return Ok(changed);
         };
-        if client.capabilities.is_none() && client.started.elapsed() > Duration::from_secs(20) {
-            return Err("Initialization timed out.".into());
-        }
         let current = stamp(&self.editor, cx);
         let focused =
             self.editor.read(cx).focus_handle(cx).is_focused(window) && !self.systems_active;
@@ -954,7 +963,6 @@ impl AppShell {
         if self.systems_active {
             return;
         }
-        let state = &mut self.ide.language;
         let view = self.editor.read(cx);
         if view.cursor_count() != 1
             || view.len_bytes() > MAX_SOURCE
@@ -966,17 +974,17 @@ impl AppShell {
         }
         let current = stamp(&self.editor, cx);
         view.focus_handle(cx).focus(window);
+        let sync = self.sync_language(cx);
+        let state = &mut self.ide.language;
         state.popup = None;
-        let result = state
-            .sync(&self.editor, self.path.as_deref(), &self.extensions, cx)
-            .and_then(|_| {
-                state.pending_auto = None;
-                state
-                    .client
-                    .as_mut()
-                    .ok_or("Start a language server first.".to_owned())?
-                    .ask(feature, current.caret)
-            });
+        let result = sync.and_then(|_| {
+            state.pending_auto = None;
+            state
+                .client
+                .as_mut()
+                .ok_or("Start a language server first.".to_owned())?
+                .ask(feature, current.caret)
+        });
         if feature != Feature::Complete {
             self.panel = Panel::Language;
             self.panels_visible = true;
@@ -1002,17 +1010,9 @@ impl AppShell {
         cx.notify();
     }
     pub(crate) fn diagnostic_ranges(&self, cx: &Context<Self>) -> Vec<Range<usize>> {
-        let lang = &self.ide.language;
-        if let Some(client) = &lang.client
-            && lang.synced.as_ref().is_some_and(|(id, rev, path)| {
-                *id == self.editor.entity_id()
-                    && *rev == self.editor.read(cx).content_revision()
-                    && Some(path) == self.path.as_ref()
-            })
-        {
-            return client.diagnostics.iter().map(|(r, _)| r.clone()).collect();
-        }
-        vec![]
+        self.current_lsp_document(cx)
+            .map(|doc| doc.diagnostics.iter().map(|(r, _)| r.clone()).collect())
+            .unwrap_or_default()
     }
     pub(crate) fn check_popup(&mut self, window: &Window, cx: &Context<Self>) {
         let state = &mut self.ide.language;
@@ -1132,7 +1132,11 @@ impl AppShell {
     }
     pub(crate) fn language_view(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.ide.language;
-        let active = state.client.is_some();
+        let client = state
+            .client
+            .as_ref()
+            .filter(|c| self.active_language_tab().is_some_and(|t| t.matches(c)));
+        let active = client.is_some();
         let mut toolbar = bar()
             .id("language-toolbar")
             .overflow_x_scroll()
@@ -1148,6 +1152,15 @@ impl AppShell {
                     })),
                 )
             });
+        if !state.background.is_empty() {
+            toolbar = toolbar.child(button("lsp-stop-all", "Stop all").on_click(cx.listener(
+                |s, _, _, cx| {
+                    s.ide.language.background.clear();
+                    s.ide.language.stop("All servers stopped.".into());
+                    cx.notify();
+                },
+            )));
+        }
         for (action, label) in [
             (Feature::Complete, "Complete"),
             (Feature::Hover, "Hover"),
@@ -1174,13 +1187,18 @@ impl AppShell {
         if !state.message.is_empty() {
             list = list.child(state.message.clone());
         }
-        if let Some(client) = &state.client {
+        if let Some(client) = client {
+            let document = self.current_lsp_document(cx);
+            let diagnostics = document
+                .map(|d| d.diagnostics.as_slice())
+                .unwrap_or_default();
             list = list
                 .child(format!(
-                    "{}   ·   {}   ·   {} diagnostics",
+                    "{}   ·   {}   ·   {} files   ·   {} diagnostics",
                     client.name,
                     client.root.display(),
-                    client.diagnostics.len()
+                    client.documents.len(),
+                    diagnostics.len()
                 ))
                 .child(
                     div()
@@ -1189,7 +1207,13 @@ impl AppShell {
                         .child(client.program.display().to_string()),
                 )
                 .child(div().whitespace_normal().child(client.info.clone()));
-            for (i, location) in client.results.iter().cloned().enumerate() {
+            for (i, location) in client
+                .results
+                .iter()
+                .filter(|_| document.is_some())
+                .cloned()
+                .enumerate()
+            {
                 list = list.child(
                     button(("location", i), location.label).on_click(cx.listener(
                         move |s, _, w, cx| {
@@ -1204,21 +1228,15 @@ impl AppShell {
                     )),
                 );
             }
-            for (i, (range, label)) in client.diagnostics.iter().cloned().enumerate() {
+            for (i, (range, label)) in diagnostics.iter().cloned().enumerate() {
+                let source = document.map(|d| (d.uri.clone(), d.version, d.source));
                 list = list.child(
                     button(("diagnostic", i), label)
                         .whitespace_normal()
                         .on_click(cx.listener(move |s, _, w, cx| {
-                            if s.ide
-                                .language
-                                .synced
-                                .as_ref()
-                                .is_some_and(|(id, rev, path)| {
-                                    *id == s.editor.entity_id()
-                                        && *rev == s.editor.read(cx).content_revision()
-                                        && Some(path) == s.path.as_ref()
-                                })
-                            {
+                            if s.current_lsp_document(cx).is_some_and(|d| {
+                                Some((d.uri.clone(), d.version, d.source)) == source
+                            }) {
                                 s.editor
                                     .update(cx, |e, cx| e.select_range(range.clone(), cx));
                                 s.show_editor(w, cx);
@@ -1228,6 +1246,29 @@ impl AppShell {
             }
         } else if state.message.is_empty() {
             list=list.child("Open a supported source file and start a trusted server. Ctrl+Space also works offline.");
+        }
+        for (i, c) in state.background.iter().enumerate() {
+            let name = format!(
+                "{}  ·  {}  ·  {} files",
+                c.name,
+                c.root.display(),
+                c.documents.len()
+            );
+            let server = c.server.clone();
+            let root = c.root.clone();
+            list = list.child(
+                bar()
+                    .child(button(("lsp-stop-idle", i), "Stop").on_click(cx.listener(
+                        move |s, _, _, cx| {
+                            s.ide
+                                .language
+                                .background
+                                .retain(|c| c.root != root || c.server != server);
+                            cx.notify();
+                        },
+                    )))
+                    .child(div().truncate().text_color(rgb(0x9caec9)).child(name)),
+            );
         }
         pane().child(toolbar).child(list)
     }
@@ -1257,6 +1298,9 @@ mod tests {
         let doc = Document {
             uri: Url::parse("file:///test.c").unwrap(),
             snapshot: buffer("a\r\nλ🦀foo"),
+            version: 1,
+            source: None,
+            diagnostics: vec![],
         };
         assert_eq!(doc.position(5).unwrap(), json!({"line":1,"character":3}));
         assert_eq!(doc.offset(&json!({"line":1,"character":2})), None);
@@ -1289,7 +1333,7 @@ mod tests {
                 "timeout {} {} {:?}",
                 client.name,
                 client.info,
-                client.diagnostics
+                client.document().map(|doc| &doc.diagnostics)
             );
             if let Some(msg) = client.peer.next().unwrap() {
                 if let Some((_, items)) = client.handle(msg).unwrap() {
@@ -1332,7 +1376,7 @@ mod tests {
             if !rust {
                 let bad = "int answer(void){return 42;}\nint main(void){/*🦀*/return ans;}";
                 c.sync(&path, lang, buffer(bad)).unwrap();
-                until(&mut c, |c| !c.diagnostics.is_empty());
+                until(&mut c, |c| !c.document().unwrap().diagnostics.is_empty());
                 let caret = bad.chars().count() - 2;
                 c.ask(Feature::Complete, caret).unwrap();
                 let items = until(&mut c, |c| c.request.is_none());
@@ -1361,7 +1405,7 @@ mod tests {
                 c.ask(Feature::References, good.len() - 6).unwrap();
                 until(&mut c, |c| c.request.is_none());
                 assert!(c.results.len() >= 2, "{}", c.info);
-                assert!(c.diagnostics.is_empty());
+                assert!(c.document().unwrap().diagnostics.is_empty());
                 c.naming = Some(("answer".into(), "solution".into()));
                 c.ask(Feature::Rename, 4).unwrap();
                 until(&mut c, |c| c.request.is_none());
@@ -1388,7 +1432,7 @@ mod tests {
                 );
             }
             c.close().unwrap();
-            assert!(c.document.is_none());
+            assert!(c.documents.is_empty());
         }
     }
     #[test]
@@ -1585,16 +1629,18 @@ mod tests {
             client.info
         );
     }
+    #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires vscode-json-language-server"]
+    #[ignore = "requires bubblewrap and Python 3"]
     fn manifest_server_receives_unsaved_documents() {
         let root = tempfile::tempdir().unwrap();
         let files = tempfile::tempdir().unwrap();
-        let (exe, args) = Server::Json.resolve().unwrap();
+        let script = root.path().join("fake.py");
+        std::fs::write(&script, include_str!("../../tests/fixtures/lesson_lsp.py")).unwrap();
         let manifest = json!({
             "schema": 1, "id":"lesson", "name":"Lessons",
             "languages":[{"id":"lessondata", "extensions":["lessondata"], "grammar":"json",
-                "server":{"executable":exe,"args":args}}]
+                "server":{"executable":"/usr/bin/python3","args":["-I","-S",script]}}]
         });
         std::fs::write(files.path().join("test.json"), manifest.to_string()).unwrap();
         let mut registry = ale_languages::extensions::Registry::load(files.path()).unwrap();

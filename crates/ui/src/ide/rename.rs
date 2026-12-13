@@ -11,7 +11,7 @@ pub(crate) struct Rename {
     pub root: PathBuf,
     pub source: PathBuf,
     pub source_start: usize,
-    pub version: u64,
+    pub versions: BTreeMap<PathBuf, u64>,
     pub before: String,
     pub after: String,
     pub edit: Value,
@@ -43,7 +43,12 @@ impl Rename {
         let mut files = BTreeMap::new();
         let mut insert = |uri: &str, edits: &'a [Value], version: &Value| -> Result<(), String> {
             let path = checked_path(&self.root, uri)?;
-            if !version.is_null() && (path != self.source || version != self.version) {
+            if !version.is_null()
+                && !self
+                    .versions
+                    .get(&path)
+                    .is_some_and(|expected| version == *expected)
+            {
                 return Err("Stale document version.".into());
             }
             if files.len() >= 32 || edits.is_empty() || files.insert(path, edits).is_some() {
@@ -155,9 +160,9 @@ mod tests {
         let uri = Url::from_file_path(&source).unwrap();
         let mut r = Rename {
             root: dir.path().into(),
-            source,
+            source: source.clone(),
             source_start: 4,
-            version: 3,
+            versions: BTreeMap::from([(source, 3)]),
             before: "original".into(),
             after: "updated".into(),
             edit: json!({"documentChanges":[{"textDocument":{"uri":uri.as_str(),"version":3},"edits":[{"range":{"start":{"line":0,"character":4},"end":{"line":0,"character":12}},"newText":"updated"}]}]}),

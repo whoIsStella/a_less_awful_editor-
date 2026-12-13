@@ -97,7 +97,7 @@ impl AppShell {
                     if s.ide.debugger.poll() || changed {
                         cx.notify();
                     }
-                    s.ide.polling = s.ide.language.client.is_some() || s.ide.debugger.active();
+                    s.ide.polling = s.ide.language.running() || s.ide.debugger.active();
                     s.ide.polling
                 });
                 if !matches!(running, Ok(true)) {

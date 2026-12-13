@@ -86,8 +86,8 @@ export ALE_GOFMT="$(command -v gofmt)"
 ```
 
 The editor passes `--stdio` to the Python, web and JSON servers. Overrides
-are executable paths with no arguments. See the [formatter table](scratch-editor.md#format-document-on-linux)
-for Linux settings. To add a custom language ID, filename suffix and server
+are executable paths with no arguments. See the [formatter table](scratch-editor.md#format-document)
+for platform settings. To add a custom language ID, filename suffix and server
 arguments, use a [local extension](extensions.md).
 
 ## Completion, diagnostics and navigation
@@ -108,13 +108,26 @@ arguments, use a [local extension](extensions.md).
    signature, active parameter and its documentation when available.
    Click a location to open it. The editor converts UTF-16 columns, including
    positions after emoji, to its own character offsets.
-4. Use **Restart** to change server language or recover a failed connection.
-   **Stop** disconnects the server. Switching workspace folders stops the
-   language server and debugger and clears their temporary state.
+4. To use several languages together, switch to another source file and
+   choose **Start server** again. The editor routes commands to the server
+   for the current file. **Restart** replaces only that server. **Stop**
+   disconnects one server. **Stop all** disconnects every server in the
+   window. Switching workspace folders stops all servers and the debugger.
 
-One server runs per window. It synchronizes the active matching file up to
-1 MiB under its root. Switching files closes the previous document on the
-server. Save edits in other tabs before requesting cross-file results.
+Up to eight approved servers can run in one window. JavaScript, JSX,
+TypeScript and TSX share one TypeScript server. C and C++ share clangd.
+Each server receives all matching open tabs under its approved workspace
+root, including unsaved edits, up to 1 MiB per file. Outside the workspace
+the editor uses the file's parent folder as a separate root. Opening a tab
+alone never launches a new process. Closing a tab, changing its file type
+or exceeding the size limit stops synchronization of that document.
+
+Switching tabs preserves per-file diagnostics and unsaved changes on each
+server. Only the current file can show completions and navigation results.
+An inactive server that disconnects leaves the other servers running.
+Extension servers require sandbox support and never fall back to a regular
+host process. See [extension isolation](extensions.md) before granting access.
+
 Source navigation uses the server's index, which can be incomplete while it
 loads. The client displays up to 100 diagnostics, 80 suggestions, 150 locations
 or 250 outline entries. It accepts plain-text completions at a single caret
@@ -217,7 +230,7 @@ prevent launch.
 ## Verification
 
 Run `bash scripts/check-editor.sh` for the workspace suite. Use
-`bash scripts/check-ide.sh` on Linux with the tools above, Git, a C compiler
+`bash scripts/check-ide.sh` on Linux with the tools above, Git, bubblewrap, Python 3, a C compiler
 at `/usr/bin/cc` and permission to debug a child. Set
 `ALE_REQUIRE_FORMATTERS=1` to require every formatter, as Linux CI does.
 

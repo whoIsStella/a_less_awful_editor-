@@ -61,7 +61,7 @@ impl From<std::io::Error> for SaveError {
     }
 }
 
-fn checked_path(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn checked_path(path: &Path) -> Result<PathBuf, String> {
     let path = if path.is_absolute() {
         path.to_owned()
     } else {
