@@ -24,7 +24,8 @@ jobs:
           sudo apt-get install -y \
             build-essential clang cmake binutils nasm libasound2-dev libfontconfig-dev \
             libglib2.0-dev libssl-dev libvulkan1 libwayland-dev \
-            libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev clangd lldb clang-format
+            libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev clangd lldb clang-format \
+            zlib1g-dev bubblewrap mesa-vulkan-drivers xvfb xauth openbox xdotool x11-utils dbus-x11
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -55,6 +56,12 @@ jobs:
         run: |
           target/debug/a-less-awful-editor --help > "$RUNNER_TEMP/help.txt"
           grep -F 'Usage: a-less-awful-editor' "$RUNNER_TEMP/help.txt"
+
+      - name: Edit and save with a real X11 window
+        run: bash scripts/check-linux-desktop.sh
+
+      - name: Verify native decompiler and editor round trip
+        run: bash scripts/check-native-worker.sh "$RUNNER_TEMP/ale-native-cache"
 
       - uses: actions/setup-node@v6
         with:

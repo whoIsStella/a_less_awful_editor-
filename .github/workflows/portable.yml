@@ -2,7 +2,7 @@ name: Desktop builds and portable tests
 
 on:
   push:
-    branches: [main, development]
+    branches: [main, development, codex/production-hardening]
   pull_request:
   workflow_dispatch:
 
@@ -23,6 +23,20 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Install Linux extension sandbox
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Run native formatters, resource limits and sandbox checks
+        shell: bash
+        run: |
+          export ALE_RUSTFMT="$(rustup which rustfmt)"
+          export ALE_GOFMT="$(go env GOROOT)/bin/gofmt"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export ALE_GOFMT="$(go env GOROOT)/bin/gofmt.exe"
+          fi
+          cargo test --locked -p ale-host-tools -- --include-ignored
       - name: Test portable crates
         run: cargo test --locked --lib -p ale-editor-core -p ale-languages -p ale-systems-core
       - name: Check responsiveness
@@ -68,3 +82,13 @@ jobs:
         run: |
           target/debug/a-less-awful-editor --help > help.txt
           grep -F 'Usage: a-less-awful-editor' help.txt
+
+      - name: Open and close a native Windows window
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 2
+        run: ./scripts/check-windows-desktop.ps1
+      - name: Open and close a native macOS window
+        if: runner.os == 'macOS'
+        timeout-minutes: 3
+        run: swift scripts/check-macos-desktop.swift
