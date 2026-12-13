@@ -8,7 +8,7 @@ metadata = json.loads(subprocess.check_output(
 ))
 packages = {package["id"]: package for package in metadata["packages"]}
 nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-for core in ("ale-editor-core", "ale-systems-core", "ale-languages"):
+for core in ("ale-editor-core", "ale-systems-core", "ale-languages", "ale-host-tools"):
     root = next(key for key, package in packages.items() if package["name"] == core)
     pending = [(root, [core])]
     seen = set()

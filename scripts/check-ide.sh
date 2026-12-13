@@ -13,4 +13,4 @@ if [[ -z "${ALE_RUSTFMT:-}" ]] && command -v rustup >/dev/null; then
     fi
 fi
 cargo test --locked -p ale-ui --lib -- --include-ignored ide::
-cargo test --locked -p ale-host-tools
+cargo test --locked -p ale-host-tools -- --include-ignored
