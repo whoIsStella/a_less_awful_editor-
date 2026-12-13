@@ -1,9 +1,11 @@
-//! Explicit local LLDB DAP launch. Never execute the document being inspected
+//! Explicit local LLDB and debugpy launches. Never execute the document being inspected
 //! or select a project program implicitly.
+mod adapter;
 use super::{
     peer::{Peer, executable},
     *,
 };
+use adapter::Adapter;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -79,6 +81,7 @@ enum Phase {
     Ended,
 }
 struct Session {
+    adapter: Adapter,
     peer: Peer,
     program: PathBuf,
     options: LaunchOptions,
@@ -100,11 +103,16 @@ struct Pending {
     sent: Instant,
 }
 impl Session {
-    fn start(program: PathBuf, options: LaunchOptions) -> Result<Self, String> {
-        let adapter = executable("ALE_LLDB_DAP", "lldb-dap")?;
+    fn start(
+        program: PathBuf,
+        options: LaunchOptions,
+        adapter_path: PathBuf,
+    ) -> Result<Self, String> {
+        let adapter = Adapter::for_target(&program);
         let parent = program.parent().ok_or("Missing program folder")?;
-        let peer = Peer::start(adapter, vec![], parent);
+        let peer = Peer::start(adapter_path, vec![], parent);
         let mut session = Self {
+            adapter,
             peer,
             program,
             options,
@@ -119,7 +127,7 @@ impl Session {
             selected: 0,
             locals: vec![],
         };
-        session.send("initialize",json!({"adapterID":"lldb","clientID":"ale","pathFormat":"path","linesStartAt1":true,"columnsStartAt1":true,"supportsRunInTerminalRequest":false}))?;
+        session.send("initialize", adapter.initialize())?;
         Ok(session)
     }
     fn send(&mut self, method: &'static str, args: Value) -> Result<(), String> {
@@ -224,11 +232,22 @@ impl Drop for Session {
 }
 
 impl Debugger {
+    #[cfg(test)]
     fn launch(&mut self, path: PathBuf, options: LaunchOptions) -> Result<(), String> {
+        let executable = Adapter::for_target(&path).executable()?;
+        self.launch_with(path, options, executable)
+    }
+
+    fn launch_with(
+        &mut self,
+        path: PathBuf,
+        options: LaunchOptions,
+        adapter_path: PathBuf,
+    ) -> Result<(), String> {
         if !path.is_absolute() || !path.is_file() {
-            return Err("Select an existing executable.".into());
+            return Err("Select an existing executable or Python file.".into());
         }
-        self.session = Some(Session::start(path, options)?);
+        self.session = Some(Session::start(path, options, adapter_path)?);
         self.status = "Starting debugger…".into();
         self.output.clear();
         for group in self.points.values_mut() {
@@ -387,12 +406,7 @@ impl Debugger {
             "initialize" => {
                 session.send(
                     "launch",
-                    json!({
-                        "program": session.program, "cwd": session.program.parent(),
-                        "args": session.options.args, "stopOnEntry": session.options.stop_on_entry,
-                        "shellExpandArguments": false, "disableASLR": false,
-                        "initCommands": ["settings set target.disable-aslr false"]
-                    }),
+                    session.adapter.launch(&session.program, &session.options),
                 )?;
             }
             "setBreakpoints" => {
@@ -675,16 +689,26 @@ impl AppShell {
                     return;
                 }
             };
+            let adapter = match Adapter::for_target(&path).executable() {
+                Ok(tool)=>tool,
+                Err(error)=>{
+                    let _=this.update_in(cx,|s,_,cx|{
+                        s.ide.debugger.status=error;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
             let detail = format!(
-                "{}\n{}\nThis runs local code with your permissions in the program's directory. \
+                "{}\nAdapter  {}\n{}\nThis runs local code with your permissions in the program's directory. \
                 Only launch a program you trust. Unsaved edits are not compiled.",
-                path.display(),
+                path.display(),adapter.display(),
                 options.describe()
             );
             let answer = this.update_in(cx, |_, window, cx| {
                 window.prompt(
                     PromptLevel::Warning,
-                    "Run this program with LLDB?",
+                    "Debug this program?",
                     Some(&detail),
                     &[
                         PromptButton::Cancel("Cancel".into()),
@@ -699,7 +723,7 @@ impl AppShell {
             if matches!(answer.await, Ok(1)) {
                 let _ = this.update_in(cx, |s, w, cx| {
                     if !s.ide.debugger.active() && s.explorer_tree.root == folder {
-                        match s.ide.debugger.launch(path, options) {
+                        match s.ide.debugger.launch_with(path, options,adapter) {
                             Ok(()) => s.start_polling(w, cx),
                             Err(error) => s.ide.debugger.status = error,
                         }
@@ -873,7 +897,7 @@ impl AppShell {
                 div()
                     .text_color(rgb(0x9abcf5))
                     .child(if state.status.is_empty() {
-                        "Choose a trusted debug build to launch.".into()
+                        "Choose a trusted executable or Python script to launch.".into()
                     } else {
                         state.status.clone()
                     }),
@@ -1150,5 +1174,64 @@ int main(int argc, char **argv) {
             assert_eq!(s.ide.debugger.options.args, ["--test", "two words"]);
             assert!(!s.ide.debugger.active());
         });
+    }
+
+    #[test]
+    #[ignore = "requires debugpy-adapter"]
+    fn python_breaks_in_an_import_and_inspects_its_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.py");
+        let helper = dir.path().join("helper.py");
+        std::fs::write(
+            &main,
+            "import sys\nfrom helper import double\nprint(double(int(sys.argv[1])))\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &helper,
+            "def double(n):\n    result = n * 2\n    return result\n",
+        )
+        .unwrap();
+        let mut d = Debugger::default();
+        d.toggle(helper.clone(), 2).unwrap();
+        d.watches.push("n".into());
+        d.launch(
+            main.clone(),
+            LaunchOptions {
+                args: vec!["21".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        until(&mut d, |d| {
+            d.session
+                .as_ref()
+                .is_some_and(|s| s.phase == Phase::Paused && s.pending.is_empty())
+        });
+        let s = d.session.as_mut().unwrap();
+        assert_eq!(s.frames[0].path.as_ref(), Some(&helper));
+        assert_eq!(s.frames[1].path.as_ref(), Some(&main));
+        assert!(
+            s.locals.iter().any(|x| x.contains("Watch  n = 21")),
+            "{:?}",
+            s.locals
+        );
+        s.resume("next").unwrap();
+        until(&mut d, |d| {
+            d.session.as_ref().is_some_and(|s| {
+                s.frames.first().is_some_and(|f| f.line == 3) && s.pending.is_empty()
+            })
+        });
+        assert!(
+            d.session
+                .as_ref()
+                .unwrap()
+                .locals
+                .iter()
+                .any(|x| x.contains("result  =  42"))
+        );
+        d.control(DebugAction::Launch).unwrap();
+        until(&mut d, |d| !d.active());
+        assert!(d.output.contains("42"), "{} {}", d.status, d.output);
     }
 }
