@@ -321,6 +321,10 @@ impl EditorBuffer {
         self.selection
     }
 
+    pub fn newline(&self) -> &'static str {
+        self.newline
+    }
+
     pub fn selected_text(&self) -> String {
         self.text.slice(self.selection.range()).to_string()
     }

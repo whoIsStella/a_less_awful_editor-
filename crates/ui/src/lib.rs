@@ -109,6 +109,7 @@ enum Intent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
+    Extensions,
     Git,
     Language,
     Debug,
@@ -119,6 +120,7 @@ enum Panel {
 impl Panel {
     fn label(self) -> &'static str {
         match self {
+            Self::Extensions => "EXTENSIONS",
             Self::Git => "GIT",
             Self::Language => "LANGUAGE",
             Self::Debug => "DEBUG",
@@ -129,7 +131,7 @@ impl Panel {
 
     fn message(self) -> &'static str {
         match self {
-            Self::Git | Self::Debug | Self::Language => "",
+            Self::Git | Self::Debug | Self::Language | Self::Extensions => "",
             Self::Terminal => "Select Terminal to start a shell.",
             Self::Output => "Open: Ctrl+O | Find: Ctrl+F | Go to line: Ctrl+G | Menus: F10",
         }
@@ -143,6 +145,7 @@ pub struct AppShell {
     quit_approvals: Vec<(gpui::EntityId, u64)>,
     commands: commands::CommandState,
     ide: ide::Ide,
+    extensions: ide::Extensions,
     session: session_ui::SessionState,
     quick_open: quick_open::FilePicker,
     workspace_search: workspace_search_ui::SearchState,
@@ -289,6 +292,7 @@ impl AppShell {
             quit_approvals: Vec::new(),
             commands,
             ide: Default::default(),
+            extensions: Default::default(),
             session: session_ui::SessionState::new(cx),
             quick_open,
             workspace_search,
@@ -891,10 +895,7 @@ impl Render for AppShell {
                     .map(|target| format!("{}.c", target.site.name))
             })
             .unwrap_or_else(|| "Untitled".into());
-        let language = std::path::Path::new(&text_name)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .and_then(ale_editor_view::SyntaxLanguage::from_extension);
+        let language = self.extensions.grammar(&text_name);
         let diagnostics = self.diagnostic_ranges(cx);
         let (points, line) = self.debug_markers();
         self.editor.update(cx, |editor, _| {
@@ -946,6 +947,7 @@ impl Render for AppShell {
             Panel::Git,
             Panel::Language,
             Panel::Debug,
+            Panel::Extensions,
         ]
         .into_iter()
         .map(|panel| {
@@ -956,6 +958,7 @@ impl Render for AppShell {
                 Panel::Git => "Git",
                 Panel::Language => "Language",
                 Panel::Debug => "Debug",
+                Panel::Extensions => "Extensions",
             };
             div()
                 .id(panel.label())
@@ -1240,7 +1243,15 @@ impl Render for AppShell {
                         .border_t_1()
                         .border_color(rgb(0x2a313c))
                         .bg(rgb(0x15191f))
-                        .child(div().h(px(28.0)).flex_shrink_0().flex().children(tabs))
+                        .child(
+                            div()
+                                .id("panel-tabs")
+                                .h(px(28.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .overflow_x_scroll()
+                                .children(tabs),
+                        )
                         .child(div().when(self.panel == Panel::Terminal, |v| {
                             v.flex_1()
                                 .min_h_0()
@@ -1273,6 +1284,9 @@ impl Render for AppShell {
                                     )
                                 })
                         }))
+                        .when(self.panel == Panel::Extensions, |v| {
+                            v.child(div().flex_1().min_h_0().child(self.extensions_view(cx)))
+                        })
                         .when(self.panel == Panel::Debug, |v| {
                             v.child(div().flex_1().min_h_0().child(self.debug_view(cx)))
                         })

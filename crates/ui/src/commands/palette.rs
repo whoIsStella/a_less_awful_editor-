@@ -38,7 +38,7 @@ impl Palette {
 
 struct Entry {
     category: &'static str,
-    label: &'static str,
+    label: String,
     shortcut: &'static str,
     command: Command,
 }
@@ -79,7 +79,7 @@ fn matches(query: &str, text_editor: bool) -> Vec<Entry> {
                 rank,
                 Entry {
                     category,
-                    label,
+                    label: label.into(),
                     shortcut,
                     command,
                 },
@@ -91,6 +91,36 @@ fn matches(query: &str, text_editor: bool) -> Vec<Entry> {
 }
 
 impl AppShell {
+    fn palette_entries(&self, query: &str, text_editor: bool) -> Vec<Entry> {
+        let mut entries = matches(query, text_editor);
+        if !text_editor {
+            return entries;
+        }
+        let q = query.trim().to_lowercase();
+        let mut first = Vec::new();
+        for (package, item, snippet) in self.extensions.registry.snippets(self.snippet_scope()) {
+            let name = &self.extensions.registry.packages[package].name;
+            let label = format!("{}  ·  {name}", snippet.title);
+            let title = format!("snippet {label}").to_lowercase();
+            if !q.split_whitespace().all(|w| title.contains(w)) {
+                continue;
+            }
+            let entry = Entry {
+                category: "Snippet",
+                label,
+                shortcut: "",
+                command: Command::Snippet(self.extensions.generation, package, item),
+            };
+            if !q.is_empty() && snippet.title.to_lowercase().starts_with(&q) {
+                first.push(entry);
+            } else {
+                entries.push(entry);
+            }
+        }
+        first.extend(entries);
+        first
+    }
+
     pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.commands.palette.visible {
             return;
@@ -114,15 +144,18 @@ impl AppShell {
     pub(crate) fn submit_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let p = &self.commands.palette;
         if p.visible
-            && let Some(entry) = matches(&p.input.read(cx).text(), p.text_editor).get(p.selected)
+            && let Some(entry) = self
+                .palette_entries(&p.input.read(cx).text(), p.text_editor)
+                .get(p.selected)
         {
             self.execute_command(entry.command, window, cx);
         }
     }
 
     fn palette_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let p = &self.commands.palette;
+        let count = self.palette_entries(&p.query, p.text_editor).len().max(1);
         let p = &mut self.commands.palette;
-        let count = matches(&p.query, p.text_editor).len().max(1);
         match event.keystroke.key.as_str() {
             "escape" => self.close_menu(window, cx),
             "down" => p.selected = (p.selected + 1) % count,
@@ -137,7 +170,7 @@ impl AppShell {
 
     pub(crate) fn palette_popup(&self, cx: &mut Context<Self>) -> Div {
         let p = &self.commands.palette;
-        let entries = matches(&p.query, p.text_editor);
+        let entries = self.palette_entries(&p.query, p.text_editor);
         let total = entries.len();
         let start = p
             .selected

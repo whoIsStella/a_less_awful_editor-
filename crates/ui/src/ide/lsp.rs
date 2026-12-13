@@ -298,6 +298,10 @@ fn local(text: &str, caret: usize) -> Vec<Choice> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Server {
+    Extension {
+        id: String,
+        tool: ale_languages::extensions::Server,
+    },
     Clangd,
     RustAnalyzer,
     Pyright,
@@ -323,6 +327,15 @@ impl Server {
 
     fn resolve(&self) -> Result<(PathBuf, Vec<String>), String> {
         let (key, name, args): (_, _, &[&str]) = match self {
+            Self::Extension { tool, .. } => {
+                if !tool.executable.is_absolute() || !tool.executable.is_file() {
+                    return Err(format!(
+                        "Missing extension server · {}",
+                        tool.executable.display()
+                    ));
+                }
+                return Ok((tool.executable.clone(), tool.args.clone()));
+            }
             Self::Clangd => (
                 "ALE_CLANGD",
                 "clangd",
@@ -443,7 +456,10 @@ impl Client {
                 json!({"textDocument":id,"contentChanges":[change]}),
             )?;
         } else {
-            let lang = language.id();
+            let lang = match &self.server {
+                Server::Extension { id, .. } => id.as_str(),
+                _ => language.id(),
+            };
             self.notify("textDocument/didOpen",json!({"textDocument":{"uri":uri.as_str(),"languageId":lang,"version":self.version,"text":text}}))?;
         }
         self.document = Some(Document { uri, snapshot });
@@ -666,6 +682,7 @@ impl Language {
         &mut self,
         editor: &Entity<EditorView>,
         path: Option<&Path>,
+        extensions: &Extensions,
         cx: &Context<AppShell>,
     ) -> Result<bool, String> {
         let Some(client) = &mut self.client else {
@@ -676,9 +693,14 @@ impl Language {
         }
         let view = editor.read(cx);
         let compatible = path.zip(view.syntax_language()).filter(|(p, lang)| {
-            p.starts_with(&client.root)
-                && Server::builtin(*lang) == client.server
-                && view.len_bytes() <= MAX_SOURCE
+            let matches = match (extensions.profile(p), &client.server) {
+                (Some(profile), Server::Extension { id, tool }) => {
+                    profile.id == *id && profile.server.as_ref() == Some(tool)
+                }
+                (None, server) => Server::builtin(*lang) == *server,
+                _ => false,
+            };
+            p.starts_with(&client.root) && matches && view.len_bytes() <= MAX_SOURCE
         });
         let Some((path, lang)) = compatible else {
             if self.synced.take().is_some() {
@@ -742,7 +764,7 @@ impl AppShell {
             }
             let caret = view.selection().head;
             let state = &mut self.ide.language;
-            state.sync(&self.editor, self.path.as_deref(), cx)?;
+            state.sync(&self.editor, self.path.as_deref(), &self.extensions, cx)?;
             state.pending_auto = None;
             let client = state
                 .client
@@ -774,6 +796,20 @@ impl AppShell {
         };
         cx.notify();
     }
+    pub(super) fn stop_extension_server(&mut self) {
+        if self
+            .ide
+            .language
+            .client
+            .as_ref()
+            .is_some_and(|c| matches!(c.server, Server::Extension { .. }))
+        {
+            self.ide
+                .language
+                .stop("Extension settings changed. Start the server again.".into());
+        }
+    }
+
     pub(crate) fn start_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panel = Panel::Language;
         self.panels_visible = true;
@@ -792,7 +828,20 @@ impl AppShell {
             .clone()
             .filter(|root| path.starts_with(root))
             .unwrap_or_else(|| path.parent().unwrap().to_owned());
-        let server = Server::builtin(lang);
+        let generation = self.extensions.generation;
+        let server = if let Some(profile) = self.extensions.profile(path) {
+            let Some(tool) = &profile.server else {
+                self.ide.language.message =
+                    format!("{} provides syntax only. No server configured.", profile.id);
+                return;
+            };
+            Server::Extension {
+                id: profile.id.clone(),
+                tool: tool.clone(),
+            }
+        } else {
+            Server::builtin(lang)
+        };
         let (program, args) = match server.resolve() {
             Ok(launch) => launch,
             Err(error) => {
@@ -820,7 +869,7 @@ impl AppShell {
         cx.spawn_in(window, async move |this, cx| {
             if matches!(answer.await, Ok(1)) {
                 let _ = this.update_in(cx, |s, window, cx| {
-                    if s.explorer_tree.root != folder {
+                    if s.explorer_tree.root != folder || s.extensions.generation != generation {
                         return;
                     }
                     s.ide.language = Language::default();
@@ -843,7 +892,7 @@ impl AppShell {
         cx: &Context<Self>,
     ) -> Result<bool, String> {
         let state = &mut self.ide.language;
-        let mut changed = state.sync(&self.editor, self.path.as_deref(), cx)?;
+        let mut changed = state.sync(&self.editor, self.path.as_deref(), &self.extensions, cx)?;
         let Some(client) = &mut state.client else {
             return Ok(false);
         };
@@ -919,7 +968,7 @@ impl AppShell {
         view.focus_handle(cx).focus(window);
         state.popup = None;
         let result = state
-            .sync(&self.editor, self.path.as_deref(), cx)
+            .sync(&self.editor, self.path.as_deref(), &self.extensions, cx)
             .and_then(|_| {
                 state.pending_auto = None;
                 state
@@ -1178,7 +1227,7 @@ impl AppShell {
                 );
             }
         } else if state.message.is_empty() {
-            list=list.child("Open a trusted C, C++ or Rust source file and start a server. Ctrl+Space also works offline.");
+            list=list.child("Open a supported source file and start a trusted server. Ctrl+Space also works offline.");
         }
         pane().child(toolbar).child(list)
     }

@@ -45,6 +45,8 @@ impl CommandState {
 }
 #[derive(Clone, Copy)]
 enum Command {
+    Extensions,
+    Snippet(u64, usize, usize),
     New,
     Open,
     Folder,
@@ -136,6 +138,7 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
             ("Files Sidebar", "", Files),
             ("Refresh Files", "", Refresh),
             ("Git Changes", "", Git),
+            ("Manage Extensions", "", Extensions),
             ("Output", "", Output),
             ("Toggle Bottom Panel", "Ctrl+B", Panels),
             ("Focus Editor", "Ctrl+Alt+E", Editor),
@@ -462,6 +465,14 @@ impl AppShell {
             FindWorkspace => self.show_workspace_search(window, cx),
             NextMatch => self.find_match(false, cx),
             PreviousMatch => self.find_match(true, cx),
+            Extensions => {
+                self.panel = Panel::Extensions;
+                self.panels_visible = true;
+                cx.notify();
+            }
+            Snippet(generation, package, item) => {
+                self.insert_snippet(generation, package, item, window, cx)
+            }
             Git => self.git_refresh(cx),
             DebugTool(action) => self.debug_action(action, window, cx),
             RenameSymbol => self.open_bar(Bar::Rename, window, cx),
