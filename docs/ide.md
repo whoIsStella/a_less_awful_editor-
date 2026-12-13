@@ -1,7 +1,7 @@
 # Language tools, multiple cursors, Git and debugging
 
-The bottom panel has **Language**, **Git** and **Debug** tabs. Ctrl+B shows or
-hides it. Ctrl+Shift+P searches commands. Ctrl+Alt+E returns keyboard focus to
+The bottom panel has **Language**, **Git**, **Debug** and
+[**Extensions**](extensions.md) tabs. Ctrl+B shows or hides it. Ctrl+Shift+P searches commands. Ctrl+Alt+E returns keyboard focus to
 the editor. On macOS use Command for application shortcuts. The live tools
 described here have been tested on Linux.
 
@@ -36,7 +36,12 @@ The integration tests use the Git CLI to check the resulting index.
 | --- | --- | --- |
 | C and C++ | `clangd` | `ALE_CLANGD` |
 | Rust | `rust-analyzer` | `ALE_RUST_ANALYZER` |
-| Local debugging | `lldb-dap` | `ALE_LLDB_DAP` |
+| Python | `pyright-langserver` | `ALE_PYRIGHT` |
+| Go | `gopls` | `ALE_GOPLS` |
+| JavaScript, JSX, TypeScript and TSX | `typescript-language-server` | `ALE_TYPESCRIPT_SERVER` |
+| JSON | `vscode-json-language-server` | `ALE_JSON_SERVER` |
+| Native debugging | `lldb-dap` | `ALE_LLDB_DAP` |
+| Python debugging | `debugpy-adapter` | `ALE_DEBUGPY` |
 
 The editor checks absolute PATH entries and versioned LLVM bin directories in
 `/usr/lib`. Set overrides in the environment that starts the editor. Use a
@@ -59,12 +64,39 @@ clangd can discover it, typically the project root. For example, a CMake
 project can generate it with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`. clangd
 indexes the project in the background and may write an index cache.
 
+Install the tools you plan to use. The following Linux x86-64 example uses
+Node 24, npm, Go 1.25 and Python with venv. It keeps tool dependencies outside
+the project. Use the debugpy adapter from the virtual environment containing
+your Python project's dependencies to run that project.
+
+```bash
+tools="$HOME/.local/share/ale-tools"
+mkdir -p "$tools"
+npm install --prefix "$tools" --ignore-scripts pyright@1.1.414 typescript@5.9.3 \
+  typescript-language-server@6.1.0 vscode-langservers-extracted@4.10.0 \
+  @biomejs/cli-linux-x64@2.6.11
+python3 -m venv "$tools/venv"
+"$tools/venv/bin/python" -m pip install debugpy==1.8.22 ruff==0.17.7
+GOBIN="$tools/bin" go install golang.org/x/tools/gopls@v0.20.0
+export PATH="$tools/bin:$tools/node_modules/.bin:$PATH"
+export ALE_DEBUGPY="$tools/venv/bin/debugpy-adapter"
+export ALE_RUFF="$tools/venv/bin/ruff"
+export ALE_BIOME="$tools/node_modules/@biomejs/cli-linux-x64/biome"
+export ALE_GOFMT="$(command -v gofmt)"
+```
+
+The editor passes `--stdio` to the Python, web and JSON servers. Overrides
+are executable paths with no arguments. See the [formatter table](scratch-editor.md#format-document-on-linux)
+for Linux settings. To add a custom language ID, filename suffix and server
+arguments, use a [local extension](extensions.md).
+
 ## Completion, diagnostics and navigation
 
 1. Open a source file in a trusted folder. Choose **Language → Start server**
    in the bottom panel or **Navigate → Start Language Server** in the menu.
-   Check the folder in the confirmation dialog. Servers may run project build
-   scripts or macros. Opening a folder alone never starts a language server.
+   Check the program, arguments and workspace in the confirmation dialog.
+   Servers may run project build scripts or macros. Opening a folder alone
+   never starts a language server.
 2. Type two identifier characters or a member access operator such as `.`,
    `->` or `::` and pause briefly. Ctrl+Space also requests suggestions.
    Use ↑/↓ and Tab or Enter to accept. Escape dismisses suggestions.
@@ -86,7 +118,9 @@ server. Save edits in other tabs before requesting cross-file results.
 Source navigation uses the server's index, which can be incomplete while it
 loads. The client displays up to 100 diagnostics, 80 suggestions, 150 locations
 or 250 outline entries. It accepts plain-text completions at a single caret
-and skips snippets and items requiring additional edits such as imports.
+and skips server snippets and items requiring additional edits such as imports.
+[Extension snippets](extensions.md) run separately through the command palette
+and can expand at multiple cursors.
 
 ## Rename a symbol across files
 
@@ -131,43 +165,64 @@ operations and conflict resolution.
 
 ## Debug a local program
 
-Build a trusted program with debug information first. For C, a typical command
-is `cc -g -O0 main.c helper.c -o demo`. The debugger runs the binary you choose.
-Unsaved source or a stale build can make line numbers misleading.
+Save the source first. For native code, compile with debug information,
+for example `cc -g -O0 main.c helper.c -o demo`. Choose the resulting binary
+to launch LLDB. Choose a `.py` or `.pyw` script to launch debugpy with its
+Python environment and **Just My Code** enabled. The editor sends source
+breakpoints to the matching adapter. It does not compile or save on launch.
 
-1. Put the caret on an executable source line and press F9. A dot marks the
-   requested breakpoint. The **Debug** panel shows verification and the actual
-   line returned by the adapter. Click × to remove a breakpoint.
-2. In **Debug**, choose **Arguments…** to enter program arguments. Quote
-   values with spaces, for example `--input "sample data.txt" --count 4`.
-   Press Enter to keep them or clear the field and press Enter to reset.
-   **Stop on entry** pauses at the first instruction, which can be in the
-   platform loader. Press F5 to continue to your source breakpoint.
-3. Press F5, choose the executable and confirm the launch. It runs with your
-   permissions in the executable's directory. No build step runs automatically.
-4. At a stop, select a frame to open its source and inspect locals. The
-   gutter arrow marks the selected frame when its source is open. Select a
-   simple variable name in the editor and choose **Watch selection** to add or
-   remove a watch. Click × to remove a watch. Up to 12 names are retained.
-5. F6 steps over, F11 steps into, Shift+F11 steps out, F7 pauses and F5
+1. Put the caret on an executable line and press F9. The gutter shows a dot.
+   The **Debug** panel shows the verified line or the adapter's explanation.
+   Use F9 again or click × to remove the breakpoint.
+2. Optionally choose **Debug → Edit Breakpoint Rule…** at the line, or
+   **Edit rule…** in the panel. Press Enter to apply one rule. An empty input
+   restores an ordinary breakpoint.
+
+   | Rule | Effect |
+   | --- | --- |
+   | `if n > 0` | Stop when the adapter evaluates the condition as true. |
+   | `hit 3` | Request a positive hit count. Exact counting semantics depend on the adapter. |
+   | `log value {n}` | Log a message with an interpolated value and keep running. |
+
+   The editor checks adapter support before launch. A rule can contain up
+   to 512 bytes on one line. Conditions and log expressions can run code
+   or change program state. Use trusted expressions.
+3. Choose **Arguments…** to enter program arguments. Quote values with spaces,
+   for example `--input "sample data.txt" --count 4`. Press Enter to accept or
+   clear the field and press Enter to reset. **Stop on entry** may pause in
+   the platform loader. F5 continues to a source breakpoint.
+4. Press F5, choose the program and review the adapter path, program and
+   arguments before launching. It runs with your permissions in the
+   program's directory. Keep secrets out of command-line arguments.
+5. When paused, select a thread and stack frame to see its source and
+   locals. The gutter arrow marks the selected frame. Choose **▸** beside
+   a local or watch to fetch nested values. Select a simple variable name
+   in the editor and choose **Watch selection** to toggle a watch.
+6. F6 steps over, F11 steps into, Shift+F11 steps out, F7 pauses and F5
    continues. Shift+F5 stops the session. F10 remains the menu shortcut.
 
-This launch workflow uses LLDB's Debug Adapter Protocol over stdio. It supports
-a single local program, up to 64 source breakpoints, 50 frames and a bounded
-output log. Arguments use shell-style quoting and pass directly to LLDB with
-shell expansion disabled. The limit is 128 arguments and 4096 input bytes.
-Launch options stay in memory until the workspace changes or the window
-closes. Arguments appear in the launch prompt and may be visible to other
-processes. Keep secrets out of them. It does not attach to existing processes,
-provide interactive program input or persist debug sessions. A host policy
-that forbids debugging a child process can prevent launch.
+The editor uses the Debug Adapter Protocol over stdio for one local program.
+It retains up to 64 breakpoints and 12 watches per window, lists up to 100
+threads plus the stopped thread and requests 50 frames per thread. Inspection
+is limited to 100 children per request, 64 expanded references per frame,
+six levels and 300 rows. Changing frames or resuming drops cached children
+and ignores late inspection replies. Output retains the latest 16 KiB.
+
+The editor passes up to 128 arguments from 4096 input bytes without shell
+expansion. Launch options live until the workspace changes or the window
+closes. Attaching to an existing process, interactive input and persistent
+debug sessions are unsupported. Host restrictions on child debugging can
+prevent launch.
 
 ## Verification
 
-Run `bash scripts/check-editor.sh` for the ordinary workspace suite. Use
-`bash scripts/check-ide.sh` to include the live integration tests with the
-tools above, Git, a C compiler at `/usr/bin/cc` and permission to debug a
-child process. The tests use disposable repositories and source fixtures.
-They exercise completion and rename, stage and unstage changes, stop in a second C
-source file, inspect the caller and a watched argument, step, pause and exit.
-A separate fixture checks stop on entry and literal argument passing.
+Run `bash scripts/check-editor.sh` for the workspace suite. Use
+`bash scripts/check-ide.sh` on Linux with the tools above, Git, a C compiler
+at `/usr/bin/cc` and permission to debug a child. Set
+`ALE_REQUIRE_FORMATTERS=1` to require every formatter, as Linux CI does.
+
+The tests use disposable projects. They check unsaved edits with each
+language server, extension routing, completion, rename, Git staging, native
+and Python breakpoints, stepping, watches, thread switching, nested values
+and shutdown. The [performance guide](performance.md) covers the portable
+platform checks and timing budgets.

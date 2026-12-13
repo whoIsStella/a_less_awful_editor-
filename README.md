@@ -11,16 +11,21 @@ QEMU/KVM management and hardware design tools are still ahead.
 
 ## What works now
 
-Open a C, C++ or Rust file for incremental Tree-sitter highlighting. Use
-**Ctrl+Shift+P** to search menu commands, **Code** to edit selected lines and
-**Alt+Shift+F** to format a document with a local tool. See the
-[editing guide](docs/scratch-editor.md#code-editing) for setup and limits.
+Open C, C++, Rust, Python, Go, JavaScript, JSX, TypeScript, TSX or JSON files
+for incremental Tree-sitter highlighting. Use **Ctrl+Shift+P** to search
+commands, **Ctrl+D** or Alt-click to edit multiple locations and **Alt+Shift+F**
+to [format the document](docs/scratch-editor.md#format-document-on-linux).
 
-Use **Ctrl+D** or Alt-click to edit multiple locations. The **Language** panel
-connects to clangd or rust-analyzer for completion, navigation and cross-file
-rename previews. **Git** shows commit history and stages changes by file or
-hunk. **Debug** launches a local program through LLDB. See the
+The **Language** panel connects to local servers for completion, diagnostics,
+navigation and cross-file rename previews. **Git** shows history and stages
+changes by file or hunk. **Debug** launches native programs through LLDB and
+Python scripts through debugpy. Set a conditional breakpoint, select a thread
+and expand a variable to inspect nested values. See the
 [IDE guide](docs/ide.md) for installation, controls and safety limits.
+
+Use **View → Manage Extensions** to try the
+[example package](examples/extensions/teaching.json) or add your own
+[file types, language servers and snippets](docs/extensions.md).
 
 Binary inspection does not execute the input. Patches stay in memory until you
 export a separate copy. Recovered code is an approximation, not original source.
@@ -85,12 +90,13 @@ Inspection and byte patching work without it.
 | Definition / references / outline | F12 / Shift+F12 / Ctrl+Alt+O |
 | Review staged and working changes | View → Git Changes |
 | Toggle breakpoint / launch or continue | F9 / F5 |
+| Condition / hit count / logpoint | Debug → Edit Breakpoint Rule… |
 | Step over / in / out | F6 / F11 / Shift+F11 |
 | Pause / stop debugging | F7 / Shift+F5 |
 | Command palette | Ctrl+Shift+P or F1 |
 | Move / duplicate lines | Alt+↑ or ↓ / Alt+Shift+↑ or ↓ |
 | Indent / outdent lines | Ctrl+] / Ctrl+[ |
-| Toggle // comment | Ctrl+/ |
+| Toggle line comment | Ctrl+/ |
 | Format document on Linux | Alt+Shift+F |
 | Open menus | F10, arrows, Enter; Escape closes |
 | New / open text | Ctrl+N / Ctrl+O |
@@ -149,7 +155,7 @@ folder. Stop sends hangup to the shell and foreground group; detached daemons
 are outside cleanup.
 
 Language tools synchronize one active source file at a time. Git integration
-uses disk contents. Debugging requires a local executable and LLDB DAP.
+uses disk contents. Debugging requires a trusted local target and adapter.
 Ordinary byte patches do not repair relocations, signatures or
 checksums. Function replacement has explicit format and relocation limits.
 
@@ -164,7 +170,14 @@ See the [text editing guide](docs/scratch-editor.md),
 scripts/check-editor.sh
 ```
 
-This runs formatting, core dependency boundaries, workspace tests, Clippy and
-application linking. The native decompiler acceptance test still requires the
-pinned local worker; see the round-trip guide. A passing build is not a substitute
-for opening the app and checking it on your desktop.
+This runs formatting, dependency checks, workspace tests, Clippy and
+application linking. Run `bash scripts/check-ide.sh` with the
+[local tools installed](docs/ide.md#install-local-tools) for live integration
+tests. The native decompiler acceptance test requires the separate
+[pinned worker](docs/native-roundtrip.md).
+
+GitHub Actions builds the desktop app, tests editor input with GPUI and
+checks CLI startup on Linux, Windows and macOS. All three runners test the portable crates and measure
+[editor core latency](docs/performance.md). Linux also runs the workspace and
+live IDE suites. Desktop interaction, input methods and window system
+integration still need testing on the target machine.

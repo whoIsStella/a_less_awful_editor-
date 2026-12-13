@@ -95,12 +95,15 @@ at the start of a line excludes that line. Each change takes one Undo.
 - Enter carries forward leading spaces and tabs up to the insertion point.
   Tab inserts a tab at the caret or indents selected lines. Ctrl+] indents
   by one tab. Shift+Tab or Ctrl+[ removes one leading tab or up to four spaces.
-- Ctrl+/ adds `// ` after indentation on nonblank lines. If all nonblank
-  lines already have `//`, it removes the marker and one optional space.
+- Ctrl+/ toggles line comments after indentation on nonblank lines. Python
+  uses `#`, JSON leaves the text unchanged and other built-in languages
+  use `//`. The command handles multiple cursors on the same line once.
 - **Surround** commands wrap the selection in parentheses, brackets or braces.
   With an empty selection the caret lands inside the pair.
 
-Tree-sitter highlights C, C++ and Rust using the file extension. Headers ending
+Tree-sitter uses file extensions for C, C++, Rust, Python, Go, JavaScript,
+JSX, TypeScript, TSX and JSON. [Extensions](extensions.md) can associate
+additional suffixes with a built-in grammar. Headers ending
 in `.h` use C. Recovered C also uses the C grammar. Highlighting runs in the
 background and falls back to plain text above 512 KiB, on a parse timeout or
 when the highlight budget of 50,000 spans is exhausted.
@@ -108,12 +111,22 @@ when the highlight budget of 50,000 spans is exhausted.
 ### Format Document on Linux
 
 Alt+Shift+F runs a local formatter on the current buffer, including unsaved
-edits. The defaults are `/usr/bin/clang-format` with LLVM style for C and C++
-and `/usr/bin/rustfmt` with Rust 2024 defaults. The editor runs the tool in a
-temporary directory with an isolated environment. Project configuration is
-ignored. Set `ALE_CLANG_FORMAT` or `ALE_RUSTFMT` to a trusted absolute executable
-path to override a default. For rustup, launch from a shell after running
-`export ALE_RUSTFMT="$(rustup which rustfmt)"`.
+edits. The editor runs a trusted executable in a temporary directory with a
+minimal environment. Set an override to an absolute binary path in the
+environment that starts the editor. Use the native Biome binary. Its npm
+launcher can depend on a Node installation outside the formatter's PATH.
+
+| Source | Default executable | Override |
+| --- | --- | --- |
+| C and C++ (LLVM style) | `/usr/bin/clang-format` | `ALE_CLANG_FORMAT` |
+| Rust (2024 edition) | `/usr/bin/rustfmt` | `ALE_RUSTFMT` |
+| Python | `/usr/bin/ruff` | `ALE_RUFF` |
+| Go | `/usr/bin/gofmt` | `ALE_GOFMT` |
+| JavaScript, JSX, TypeScript, TSX and JSON | `/usr/bin/biome` | `ALE_BIOME` |
+
+For rustup, launch from a shell after running
+`export ALE_RUSTFMT="$(rustup which rustfmt)"`. See the
+[IDE guide](ide.md#install-local-tools) for other tool installations.
 
 The input limit is 512 KiB. UTF-8 BOMs, LF or CRLF style and the presence of a
 final newline are preserved. Mixed endings and CR-only documents are skipped.
