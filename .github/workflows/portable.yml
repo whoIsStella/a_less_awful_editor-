@@ -1,4 +1,4 @@
-name: Portable editor tests
+name: Desktop builds and portable tests
 
 on:
   push:
@@ -38,7 +38,7 @@ jobs:
           retention-days: 14
 
   desktop:
-    name: Desktop build and CLI (${{ matrix.os }})
+    name: Desktop build, editor interaction and CLI (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     env:
@@ -54,7 +54,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build native application
+      - name: Build application and test editor input, rendering and CLI arguments
         shell: bash
         run: |
           flags=()
@@ -62,6 +62,7 @@ jobs:
             flags+=(--features gpui/runtime_shaders)
           fi
           cargo build --locked -p a-less-awful-editor "${flags[@]}"
+          cargo test --locked -p a-less-awful-editor -p ale-editor-view "${flags[@]}"
       - name: Check command-line entry point
         shell: bash
         run: |
