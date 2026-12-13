@@ -15,6 +15,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install GPUI Linux dependencies
         run: |
@@ -22,12 +24,12 @@ jobs:
           sudo apt-get install -y \
             build-essential clang cmake binutils nasm libasound2-dev libfontconfig-dev \
             libglib2.0-dev libssl-dev libvulkan1 libwayland-dev \
-            libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev
+            libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev clangd lldb clang-format
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, rust-analyzer, rust-src
 
       - uses: Swatinem/rust-cache@v2
 
@@ -48,3 +50,40 @@ jobs:
 
       - name: Link application
         run: cargo build --locked -p a-less-awful-editor
+
+      - name: Smoke test the CLI
+        run: target/debug/a-less-awful-editor --help | grep -F 'Usage: a-less-awful-editor'
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - name: Install language and debugging tools outside the workspace
+        run: |
+          tools="$RUNNER_TEMP/editor-tools"
+          mkdir -p "$tools"
+          npm install --prefix "$tools" --ignore-scripts --no-fund --no-audit \
+            pyright@1.1.414 typescript@5.9.3 typescript-language-server@6.1.0 \
+            vscode-langservers-extracted@4.10.0 @biomejs/cli-linux-x64@2.6.11
+          python -m venv "$tools/venv"
+          "$tools/venv/bin/python" -m pip install debugpy==1.8.22 ruff==0.17.7
+          GOBIN="$tools/bin" go install golang.org/x/tools/gopls@v0.20.0
+          echo "$tools/bin" >> "$GITHUB_PATH"
+          echo "$tools/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "ALE_CLANGD=/usr/bin/clangd" >> "$GITHUB_ENV"
+          echo "ALE_LLDB_DAP=$(dirname "$(readlink -f /usr/bin/clangd)")/lldb-dap" >> "$GITHUB_ENV"
+          echo "ALE_BIOME=$tools/node_modules/@biomejs/cli-linux-x64/biome" >> "$GITHUB_ENV"
+          echo "ALE_GOFMT=$(command -v gofmt)" >> "$GITHUB_ENV"
+          echo "ALE_DEBUGPY=$tools/venv/bin/debugpy-adapter" >> "$GITHUB_ENV"
+          echo "ALE_RUFF=$tools/venv/bin/ruff" >> "$GITHUB_ENV"
+      - name: Test real language servers, formatters, Git and debug adapters
+        env:
+          ALE_REQUIRE_FORMATTERS: '1'
+        run: bash scripts/check-ide.sh

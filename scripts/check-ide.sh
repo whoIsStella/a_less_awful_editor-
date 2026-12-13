@@ -7,4 +7,10 @@ if [[ -z "${ALE_RUST_ANALYZER:-}" ]] && command -v rustup >/dev/null; then
         export ALE_RUST_ANALYZER="$analyzer"
     fi
 fi
-cargo test --locked -p ale-ui ide:: -- --include-ignored
+if [[ -z "${ALE_RUSTFMT:-}" ]] && command -v rustup >/dev/null; then
+    if formatter=$(rustup which rustfmt 2>/dev/null); then
+        export ALE_RUSTFMT="$formatter"
+    fi
+fi
+cargo test --locked -p ale-ui --lib -- --include-ignored ide:: \
+    commands::formatting::tests::configured_formatters_preserve_bom_and_newlines

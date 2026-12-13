@@ -242,6 +242,11 @@ mod tests {
         ] {
             let path = program(lang);
             if !path.is_file() {
+                assert!(
+                    std::env::var_os("ALE_REQUIRE_FORMATTERS").is_none(),
+                    "Missing {lang:?} formatter at {}",
+                    path.display()
+                );
                 continue;
             }
             let source = format!("\u{feff}{input}\r\n");
