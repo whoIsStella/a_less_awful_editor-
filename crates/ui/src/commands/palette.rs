@@ -103,25 +103,44 @@ impl AppShell {
             .iter()
             .take_while(|e| e.label.to_lowercase().starts_with(&q))
             .count();
-        for (package, item, snippet) in self.extensions.registry.snippets(self.snippet_scope()) {
-            let name = &self.extensions.registry.packages[package].name;
-            let label = format!("{}  ·  {name}", snippet.title);
-            let title = format!("snippet {label}").to_lowercase();
-            if !q.split_whitespace().all(|w| title.contains(w)) {
-                continue;
-            }
-            let entry = Entry {
-                category: "Snippet",
-                label,
-                shortcut: "",
-                command: Command::Snippet(self.extensions.generation, package, item),
+        let generation = self.extensions.generation;
+        let mut add_entry =
+            |package: usize, category: &'static str, title: &str, command: Command| {
+                let name = &self.extensions.registry.packages[package].name;
+                let label = format!("{title}  ·  {name}");
+                let full_name = format!("{category} {label}").to_lowercase();
+                if !q.split_whitespace().all(|word| full_name.contains(word)) {
+                    return;
+                }
+                let entry = Entry {
+                    category,
+                    label,
+                    shortcut: "",
+                    command,
+                };
+                if !q.is_empty() && title.to_lowercase().starts_with(&q) {
+                    entries.insert(at, entry);
+                    at += 1;
+                } else {
+                    entries.push(entry);
+                }
             };
-            if !q.is_empty() && snippet.title.to_lowercase().starts_with(&q) {
-                entries.insert(at, entry);
-                at += 1;
-            } else {
-                entries.push(entry);
-            }
+        for (package, item, snippet) in self.extensions.registry.snippets(self.snippet_scope()) {
+            add_entry(
+                package,
+                "Snippet",
+                &snippet.title,
+                Command::Snippet(generation, package, item),
+            );
+        }
+        for (package, item, transform) in self.extensions.registry.transforms(self.snippet_scope())
+        {
+            add_entry(
+                package,
+                "Transform",
+                &transform.title,
+                Command::Transform(generation, package, item),
+            );
         }
         entries
     }

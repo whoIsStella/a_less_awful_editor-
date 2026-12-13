@@ -11,6 +11,7 @@ pub(crate) struct Extensions {
     pub registry: Registry,
     folder: Option<PathBuf>,
     loading: bool,
+    transforming: bool,
     error: String,
     pub generation: u64,
 }
@@ -37,6 +38,90 @@ impl AppShell {
             .and_then(SyntaxLanguage::from_extension)
             .map(SyntaxLanguage::id)
             .unwrap_or("")
+    }
+
+    pub(crate) fn run_transform(
+        &mut self,
+        generation: u64,
+        package: usize,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.systems_active || self.busy || self.extensions.generation != generation {
+            return;
+        }
+        let Some((_, _, transform)) = self
+            .extensions
+            .registry
+            .transforms(self.snippet_scope())
+            .find(|(i, j, _)| *i == package && *j == index)
+        else {
+            return;
+        };
+        let editor = self.editor.clone();
+        let view = editor.read(cx);
+        let selection = view.selection();
+        let range = selection.range();
+        let path = self.path.clone();
+        let epoch = view.document_epoch();
+        let revision = view.content_revision();
+        if self.extensions.transforming {
+            self.status = "Wait for the current transform to finish.".into();
+        } else if view.cursor_count() != 1
+            || range.is_empty()
+            || range.len() > ale_languages::transform::MAX_TEXT
+        {
+            self.status = "Select one block of text up to 64 KiB to transform.".into();
+        } else {
+            let input = view.selected_text();
+            let bytes = transform.bytes.clone();
+            self.status = format!("Running {}…", transform.title);
+            self.extensions.transforming = true;
+            let job = cx
+                .background_executor()
+                .spawn(async move { ale_languages::transform::run(&bytes, &input) });
+            cx.spawn(async move |this, cx| {
+                let result = job.await;
+                let _ = this.update(cx, |s, cx| {
+                    s.extensions.transforming = false;
+                    let view = editor.read(cx);
+                    s.status = if s.busy
+                        || s.systems_active
+                        || s.extensions.generation != generation
+                        || s.editor.entity_id() != editor.entity_id()
+                        || s.path != path
+                        || view.document_epoch() != epoch
+                        || view.content_revision() != revision
+                        || view.selection() != selection
+                        || view.cursor_count() != 1
+                    {
+                        "Transform discarded because the document, selection or package changed."
+                            .into()
+                    } else {
+                        match result {
+                            Err(e) => e,
+                            Ok(text) if text == view.selected_text() => {
+                                "Selection unchanged.".into()
+                            }
+                            Ok(text) => {
+                                let start = range.start;
+                                let end = start + text.chars().count();
+                                editor.update(cx, |e, cx| {
+                                    e.replace_range(range, &text, cx);
+                                    e.select_range(start..end, cx);
+                                });
+                                "Selection transformed. Undo to revert.".into()
+                            }
+                        }
+                    };
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        self.focus_active(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn insert_snippet(
@@ -208,6 +293,14 @@ impl AppShell {
                         .child(format!("Snippet  ·  {}  ·  {}", snip.scope, snip.title)),
                 );
             }
+            for transform in &package.transforms {
+                row = row.child(div().text_color(rgb(0x92baf7)).whitespace_normal().child(
+                    format!(
+                        "WebAssembly  ·  {}  ·  {}",
+                        transform.scope, transform.title
+                    ),
+                ));
+            }
             list = list.child(row);
         }
         pane().child(toolbar).child(list)
@@ -217,6 +310,50 @@ impl AppShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[gpui::test]
+    fn transform_selection_is_undoable_and_cannot_overwrite_an_edit(cx: &mut gpui::TestAppContext) {
+        let (shell, cx) = cx.add_window_view(AppShell::new);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/wasm");
+        cx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.extensions.registry = Registry::load(&dir).unwrap();
+                s.toggle_extension(0, cx);
+            })
+        });
+        cx.simulate_input("abcλ untouched");
+        cx.update(|_, cx| {
+            shell
+                .read(cx)
+                .editor
+                .clone()
+                .update(cx, |e, cx| e.select_range(0..4, cx))
+        });
+        cx.dispatch_action(CommandPalette);
+        cx.simulate_input("transform uppercase");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = shell.read(cx).editor.read(cx);
+            assert_eq!(view.text(), "ABCλ untouched");
+            assert_eq!(view.selection().range(), 0..4);
+        });
+        cx.simulate_keystrokes("secondary-z");
+        cx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                assert_eq!(s.editor.read(cx).text(), "abcλ untouched");
+                s.run_transform(s.extensions.generation, 0, 0, w, cx);
+                assert!(s.extensions.transforming);
+                s.editor
+                    .update(cx, |e, cx| e.replace_range(0..4, "new", cx));
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(shell.read(cx).editor.read(cx).text(), "new untouched");
+            assert!(shell.read(cx).status.contains("discarded"));
+        });
+    }
+
     #[gpui::test]
     fn loading_enabling_inserting_undoing_and_disabling(cx: &mut gpui::TestAppContext) {
         let (shell, cx) = cx.add_window_view(AppShell::new);

@@ -1,5 +1,6 @@
 //! Portable document grammars and incremental highlighting. Offsets are Unicode scalars.
 pub mod extensions;
+pub mod transform;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 use tree_sitter::{

@@ -1,4 +1,4 @@
-//! Versioned, declarative extensions. Discovery only reads bounded JSON files.
+//! Versioned packages. Discovery reads bounded manifests and inert module bytes.
 //! The host owns consent, tool invocation, and applying edits to a document.
 use super::SyntaxLanguage;
 use serde::Deserialize;
@@ -23,6 +23,18 @@ pub struct Manifest {
     pub languages: Vec<Language>,
     #[serde(default)]
     pub snippets: Vec<Snippet>,
+    #[serde(default)]
+    pub transforms: Vec<Transform>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transform {
+    pub title: String,
+    pub scope: String,
+    pub module: String,
+    #[serde(skip)]
+    pub bytes: std::sync::Arc<[u8]>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,6 +98,21 @@ fn identifier(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
 }
 
+fn read_regular(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > max {
+        return Err(format!("Expected a regular file up to {max} bytes."));
+    }
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(max + 1).read_to_end(&mut data))
+        .map_err(|e| e.to_string())?;
+    if data.len() as u64 > max {
+        return Err(format!("File exceeds {max} bytes."));
+    }
+    Ok(data)
+}
+
 impl Registry {
     pub fn load(path: &Path) -> Result<Self, String> {
         if !path.is_absolute() {
@@ -117,18 +144,8 @@ impl Registry {
     }
 
     fn load_one(&mut self, path: &Path) -> Result<(), String> {
-        let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-        if !meta.is_file() || meta.len() > MAX_BYTES {
-            return Err("Expected a regular manifest up to 64 KiB.".into());
-        }
-        let mut data = Vec::new();
-        fs::File::open(path)
-            .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut data))
-            .map_err(|e| e.to_string())?;
-        if data.len() as u64 > MAX_BYTES {
-            return Err("Manifest exceeds 64 KiB.".into());
-        }
-        let m: Manifest = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+        let data = read_regular(path, MAX_BYTES)?;
+        let mut m: Manifest = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
         if m.schema != 1
             || !identifier(&m.id)
             || !label(&m.name)
@@ -136,14 +153,16 @@ impl Registry {
         {
             return Err("Expected schema 1, a unique id and a display name.".into());
         }
-        if (m.languages.is_empty() && m.snippets.is_empty())
+        if (m.languages.is_empty() && m.snippets.is_empty() && m.transforms.is_empty())
             || m.languages.len() > 16
             || m.snippets.len() > 64
+            || m.transforms.len() > 16
             || m.snippets.len()
+                + m.transforms.len()
                 + self
                     .packages
                     .iter()
-                    .map(|p| p.snippets.len())
+                    .map(|p| p.snippets.len() + p.transforms.len())
                     .sum::<usize>()
                 > MAX_COMMANDS
         {
@@ -192,12 +211,15 @@ impl Registry {
             }
         }
         let mut names = HashSet::new();
+        let valid_scope = |scope: &str| {
+            scope == "*"
+                || SyntaxLanguage::from_id(scope).is_some()
+                || m.languages.iter().any(|l| l.id == scope)
+        };
         for item in &m.snippets {
             if !label(&item.title)
                 || !names.insert(&item.title)
-                || !(item.scope == "*"
-                    || SyntaxLanguage::from_id(&item.scope).is_some()
-                    || m.languages.iter().any(|l| l.id == item.scope))
+                || !valid_scope(&item.scope)
                 || item.body.is_empty()
                 || item.body.len() > 8192
                 || item
@@ -209,6 +231,24 @@ impl Registry {
             {
                 return Err(format!("Invalid snippet · {}", item.title));
             }
+        }
+        for item in &mut m.transforms {
+            if !label(&item.title)
+                || !names.insert(&item.title)
+                || !valid_scope(&item.scope)
+                || !identifier(&item.module)
+                || !item.module.ends_with(".wasm")
+                || item.module.starts_with('.')
+                || item.module.contains("..")
+            {
+                return Err(format!("Invalid transform · {}", item.title));
+            }
+            // Resolve only a sibling of the manifest. Keep these bytes until
+            // explicit reload, so editing a file never replaces enabled code.
+            let file = path.with_file_name(&item.module);
+            item.bytes = read_regular(&file, super::transform::MAX_MODULE as u64)
+                .map_err(|err| format!("{} · {err}", item.module))?
+                .into();
         }
         self.packages.push(m);
         Ok(())
@@ -234,6 +274,23 @@ impl Registry {
                     .any(|ext| ext.eq_ignore_ascii_case(extension))
             })
     }
+    pub fn transforms<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> impl Iterator<Item = (usize, usize, &'a Transform)> + 'a {
+        self.packages
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.enabled(*i))
+            .flat_map(move |(i, p)| {
+                p.transforms
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, t)| t.scope == "*" || t.scope == scope)
+                    .map(move |(j, t)| (i, j, t))
+            })
+    }
+
     pub fn snippets<'a>(
         &'a self,
         scope: &'a str,
@@ -256,6 +313,44 @@ impl Registry {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn modules_are_bounded_local_and_pinned_until_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let module = dir.join("demo.wasm");
+        fs::write(&module, b"pinned bytes").unwrap();
+        for (id, name) in [
+            "demo.wasm",
+            "../demo.wasm",
+            "/demo.wasm",
+            "bad.dll",
+            "missing.wasm",
+            "nested/file.wasm",
+            "nested\\file.wasm",
+            "large.wasm",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let item = json!({"title":"Run", "module":name,"scope":"go"});
+            let data =
+                json!({"schema":1,"name":"Tools","id":format!("pkg{id}"),"transforms":[item]});
+            fs::write(dir.join(format!("{id}.json")), data.to_string()).unwrap();
+        }
+        fs::write(dir.join("large.wasm"), vec![0u8; 65537]).unwrap();
+        let mut r = Registry::load(dir).unwrap();
+        assert_eq!(r.errors.len(), 7);
+        assert_eq!(r.packages.len(), 1);
+        assert!(r.transforms("go").next().is_none());
+        fs::write(module, b"new bytes").unwrap();
+        r.toggle(0);
+        assert_eq!(
+            r.transforms("go").next().unwrap().2.bytes.as_ref(),
+            b"pinned bytes"
+        );
+        assert!(r.transforms("python").next().is_none());
+    }
+
     #[test]
     fn discovery_is_inert_and_isolates_bad_manifests() {
         let tmp = tempfile::tempdir().unwrap();

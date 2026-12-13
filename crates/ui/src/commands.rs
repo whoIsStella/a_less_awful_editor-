@@ -48,6 +48,7 @@ impl CommandState {
 enum Command {
     Extensions,
     Snippet(u64, usize, usize),
+    Transform(u64, usize, usize),
     New,
     Open,
     Folder,
@@ -483,6 +484,9 @@ impl AppShell {
                 self.panel = Panel::Extensions;
                 self.panels_visible = true;
                 cx.notify();
+            }
+            Transform(generation, package, item) => {
+                self.run_transform(generation, package, item, window, cx)
             }
             Snippet(generation, package, item) => {
                 self.insert_snippet(generation, package, item, window, cx)
