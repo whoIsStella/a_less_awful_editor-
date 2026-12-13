@@ -11,7 +11,7 @@ pub use lines::LineCommand;
 pub use multi::AddCursor;
 
 use ropey::Rope;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
 const HISTORY_LIMIT: usize = 256;
 
@@ -555,48 +555,49 @@ impl EditorBuffer {
     }
 
     pub fn snap_boundary(&self, offset: usize) -> usize {
-        let offset = offset.min(self.len_chars());
-        let line = self.text.char_to_line(offset);
-        let mut position = self.line_start(line);
-        for grapheme in self.line_text(line).unwrap_or_default().graphemes(true) {
-            let next = position + grapheme.chars().count();
-            if next > offset {
-                break;
-            }
-            position = next;
+        if offset >= self.len_chars() {
+            return self.len_chars();
         }
-        position
+        // The previous boundary before the next scalar is the boundary
+        // at or immediately preceding this offset.
+        self.previous_boundary(offset + 1)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        if offset == 0 {
-            return 0;
-        }
-        let mut line = self.text.char_to_line(offset);
-        if self.line_start(line) == offset {
-            line = line.saturating_sub(1);
-        }
-        let mut position = self.line_start(line);
-        for grapheme in self.line_text(line).unwrap_or_default().graphemes(true) {
-            let next = position + grapheme.chars().count();
-            if next >= offset {
-                return position;
-            }
-            position = next;
-        }
-        position
+        self.boundary(offset, false)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        let line = self.text.char_to_line(offset);
-        let mut position = self.line_start(line);
-        for grapheme in self.line_text(line).unwrap_or_default().graphemes(true) {
-            position += grapheme.chars().count();
-            if position > offset {
-                return position;
+        self.boundary(offset, true)
+    }
+
+    /// Walk only the rope chunks needed by the Unicode grapheme rules. A
+    /// cluster, flag sequence or emoji with joiners may span many chunks.
+    fn boundary(&self, offset: usize, forward: bool) -> usize {
+        let byte = self.text.char_to_byte(offset);
+        let mut cursor = GraphemeCursor::new(byte, self.text.len_bytes(), true);
+        let mut at = byte;
+        loop {
+            let (chunk, start, _, _) = self.text.chunk_at_byte(at);
+            let result = if forward {
+                cursor.next_boundary(chunk, start)
+            } else {
+                cursor.prev_boundary(chunk, start)
+            };
+            match result {
+                Ok(Some(n)) => return self.text.byte_to_char(n),
+                Ok(None) => return if forward { self.len_chars() } else { 0 },
+                Err(GraphemeIncomplete::PrevChunk) => at = start - 1,
+                Err(GraphemeIncomplete::NextChunk) => at = start + chunk.len(),
+                Err(GraphemeIncomplete::PreContext(n)) => {
+                    let (context, origin, _, _) = self.text.chunk_at_byte(n - 1);
+                    cursor.provide_context(&context[..n - origin], origin);
+                }
+                Err(GraphemeIncomplete::InvalidOffset) => {
+                    unreachable!("cursor and chunk must agree")
+                }
             }
         }
-        self.len_chars()
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -909,5 +910,29 @@ mod navigation_search_tests {
         assert_eq!(b.selection().head, 15);
         assert_eq!(b.text_in_range(0..b.len_chars()), original);
         assert!(!b.is_dirty());
+    }
+
+    #[test]
+    fn rope_boundaries_agree_with_contiguous_unicode_segmentation() {
+        use unicode_segmentation::UnicodeSegmentation;
+        for s in [
+            "a\r\ne\u{301}👩‍💻क्‍ष🇵🇹🇺🇳🇨🇦\t".repeat(350),
+            format!("A{}B", "\u{301}".repeat(2400)),
+            "🇵🇹🇨🇦🇺".repeat(300),
+            "👩‍👩‍👧‍👦".repeat(200),
+        ] {
+            let b = EditorBuffer::with_text(&s);
+            let mut start = 0;
+            for g in s.graphemes(true) {
+                let end = start + g.chars().count();
+                assert_eq!(b.previous_boundary(end), start, "end {end}");
+                assert_eq!(b.next_boundary(start), end, "start {start}");
+                assert_eq!(b.snap_boundary(start), start);
+                if end > start + 1 {
+                    assert_eq!(b.snap_boundary(end - 1), start);
+                }
+                start = end;
+            }
+        }
     }
 }
