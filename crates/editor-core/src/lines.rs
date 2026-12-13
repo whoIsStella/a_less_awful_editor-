@@ -37,6 +37,10 @@ impl EditorBuffer {
 
     /// Keep the original selection inside the new pair, including its direction.
     pub fn surround(&mut self, open: char, close: char) {
+        if self.has_multiple() {
+            self.surround_multiple(open, close);
+            return;
+        }
         let selection = self.selection;
         let replacement = format!("{open}{}{close}", self.text.slice(selection.range()));
         self.replace_range(selection.range(), &replacement);
@@ -49,6 +53,10 @@ impl EditorBuffer {
 
     pub fn edit_lines(&mut self, command: LineCommand) {
         use LineCommand::*;
+        if self.has_multiple() {
+            self.edit_multiple_lines(command);
+            return;
+        }
         let selection = self.selection;
         let range = selection.range();
         let first = self.position(range.start).line;

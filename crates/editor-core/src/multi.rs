@@ -137,13 +137,91 @@ impl EditorBuffer {
 
     pub fn paste(&mut self, text: &str) {
         if self.has_multiple() {
-            let parts = text.lines().collect::<Vec<_>>();
+            let parts = text.lines().take(MAX_CURSORS + 1).collect::<Vec<_>>();
             if parts.len() == self.secondary.len() + 1 {
                 self.apply_multiple(|_, _, i| parts[i].to_string());
                 return;
             }
         }
         self.insert(text);
+    }
+
+    pub(super) fn surround_multiple(&mut self, open: char, close: char) {
+        let mut selections = self
+            .selections()
+            .map(|s| (s, s == self.selection))
+            .collect::<Vec<_>>();
+        selections.sort_by_key(|(s, _)| s.range().start);
+        self.begin_edit_group();
+        for (index, (s, _)) in selections.iter_mut().enumerate().rev() {
+            self.set_selection(s.anchor, s.head);
+            self.surround(open, close);
+            let shift = 2 * index + 1;
+            s.head += shift;
+            s.anchor += shift;
+        }
+        self.install(selections);
+        self.end_edit_group();
+    }
+
+    /// Run each line operation once per affected block. Process bottom-up so
+    /// edits cannot invalidate unvisited offsets. Adjacent moves travel together.
+    pub(super) fn edit_multiple_lines(&mut self, command: super::LineCommand) {
+        use super::LineCommand::*;
+        let join = usize::from(matches!(command, MoveUp | MoveDown | Delete));
+        let mut selections = self.selections().collect::<Vec<_>>();
+        selections.sort_by_key(|s| s.range().start);
+        let mut groups: Vec<(usize, Selection, bool)> = Vec::new();
+        for s in selections {
+            let range = s.range();
+            let first = self.position(range.start).line;
+            let end = self.position(range.end);
+            let last = end.line - usize::from(end.line > first && end.column == 0);
+            if let Some((bottom, previous, active)) = groups.last_mut()
+                && first <= *bottom + join
+            {
+                if first == *bottom
+                    && first == last
+                    && self.position(previous.range().start).line == first
+                {
+                    // Coalesce multiple carets on the same row without selecting
+                    // the intervening text (typing must not erase it).
+                    if s == self.selection {
+                        *previous = s;
+                    }
+                } else {
+                    *bottom = last.max(*bottom);
+                    *previous = Selection {
+                        anchor: previous.range().start,
+                        head: if *bottom + 1 < self.line_count() {
+                            self.line_start(*bottom + 1)
+                        } else {
+                            self.len_chars()
+                        },
+                    };
+                }
+                *active |= s == self.selection;
+            } else {
+                groups.push((last, s, s == self.selection));
+            }
+        }
+        let mut completed: Vec<(Selection, bool)> = Vec::new();
+        self.begin_edit_group();
+        for (_, s, primary) in groups.into_iter().rev() {
+            let old = self.len_chars();
+            self.set_selection(s.anchor, s.head);
+            self.edit_lines(command);
+            let delta = self.len_chars() as isize - old as isize;
+            if delta != 0 {
+                for (later, _) in &mut completed {
+                    later.anchor = later.anchor.saturating_add_signed(delta);
+                    later.head = later.head.saturating_add_signed(delta);
+                }
+            }
+            completed.push((self.selection, primary));
+        }
+        self.install(completed);
+        self.end_edit_group();
     }
 
     pub(super) fn move_multiple(&mut self, movement: Movement, extend: bool) {
@@ -277,6 +355,38 @@ mod tests {
     use super::*;
     fn text(b: &EditorBuffer) -> String {
         b.text.to_string()
+    }
+    #[test]
+    fn block_edits_are_applied_once_per_line_and_undo_together() {
+        use crate::LineCommand::*;
+        let mut b = EditorBuffer::with_text("a a\r\nb\r\na");
+        for _ in 0..3 {
+            b.add_cursor(AddCursor::NextMatch);
+        }
+        b.surround('(', ')');
+        assert_eq!(text(&b), "(a) (a)\r\nb\r\n(a)");
+        assert_eq!(b.clipboard_text(), "a\na\na");
+        b.edit_lines(ToggleComment);
+        assert_eq!(text(&b), "// (a) (a)\r\nb\r\n// (a)");
+        assert_eq!(b.selections().count(), 2);
+        b.undo();
+        assert_eq!(b.selections().count(), 3);
+        b.undo();
+        assert!(!b.is_dirty());
+        b.edit_lines(Delete);
+        assert_eq!(text(&b), "b");
+        b.insert("!");
+        assert_eq!(text(&b), "!b!");
+    }
+    #[test]
+    fn adjacent_carets_move_as_a_block() {
+        let mut b = EditorBuffer::with_text("a\nb\nc\nd");
+        b.set_selection(2, 2);
+        b.add_cursor(AddCursor::Below);
+        b.edit_lines(crate::LineCommand::MoveDown);
+        assert_eq!(text(&b), "a\nd\nb\nc");
+        b.undo();
+        assert_eq!(b.selections().count(), 2);
     }
     #[test]
     fn occurrences_wrap_atomic_history_and_paste() {
