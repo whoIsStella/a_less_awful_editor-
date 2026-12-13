@@ -10,6 +10,7 @@ git2 = { version = "0.21", default-features = false }
 url = "2"
 ale-editor-core.workspace = true
 ale-languages = { path = "../languages" }
+ale-host-tools = { path = "../host-tools" }
 ale-editor-view.workspace = true
 ale-systems-core.workspace = true
 tempfile = "3"

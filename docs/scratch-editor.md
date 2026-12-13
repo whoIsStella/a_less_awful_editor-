@@ -108,30 +108,43 @@ in `.h` use C. Recovered C also uses the C grammar. Highlighting runs in the
 background and falls back to plain text above 512 KiB, on a parse timeout or
 when the highlight budget of 50,000 spans is exhausted.
 
-### Format Document on Linux
+### Format Document
 
-Alt+Shift+F runs a local formatter on the current buffer, including unsaved
-edits. The editor runs a trusted executable in a temporary directory with a
-minimal environment. Set an override to an absolute binary path in the
-environment that starts the editor. Use the native Biome binary. Its npm
-launcher can depend on a Node installation outside the formatter's PATH.
+Alt+Shift+F runs a trusted native formatter on the current buffer on Linux,
+macOS and Windows. This includes unsaved edits. The formatter receives the
+text through standard input. It runs in a temporary directory with a minimal
+environment and a ten-second timeout. It receives no project or document
+path. Use trusted binaries because they run with your permissions.
 
-| Source | Default executable | Override |
+| Source | Executable | Override |
 | --- | --- | --- |
-| C and C++ (LLVM style) | `/usr/bin/clang-format` | `ALE_CLANG_FORMAT` |
-| Rust (2024 edition) | `/usr/bin/rustfmt` | `ALE_RUSTFMT` |
-| Python | `/usr/bin/ruff` | `ALE_RUFF` |
-| Go | `/usr/bin/gofmt` | `ALE_GOFMT` |
-| JavaScript, JSX, TypeScript, TSX and JSON | `/usr/bin/biome` | `ALE_BIOME` |
+| C and C++ (LLVM style) | `clang-format` | `ALE_CLANG_FORMAT` |
+| Rust (2024 edition) | `rustfmt` | `ALE_RUSTFMT` |
+| Python | `ruff` | `ALE_RUFF` |
+| Go | `gofmt` | `ALE_GOFMT` |
+| JavaScript, JSX, TypeScript, TSX and JSON | `biome` | `ALE_BIOME` |
 
-For rustup, launch from a shell after running
-`export ALE_RUSTFMT="$(rustup which rustfmt)"`. See the
-[IDE guide](ide.md#install-local-tools) for other tool installations.
+Set an override in the environment that launches the editor. Use an absolute
+path to the binary, with no arguments. Choose the native Biome binary because
+its npm launcher may require Node outside the formatter's environment.
+The editor looks in standard installation directories when no override is set.
 
-The input limit is 512 KiB. UTF-8 BOMs, LF or CRLF style and the presence of a
-final newline are preserved. Mixed endings and CR-only documents are skipped.
-Failed tools, timeouts and stale results leave the buffer alone. Successful
-changes stay in memory until Save.
+- Linux uses `/usr/bin`.
+- macOS checks `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/local/go/bin`
+  and `/usr/bin` in order.
+- Windows looks under `%ProgramFiles%` in the `bin` directory of `LLVM`,
+  `Rust`, `Ruff`, `Go` or `Biome`. Windows requires a native `.exe` file.
+
+For rustup, first run `rustup component add rustfmt`. In Bash or Zsh run
+`export ALE_RUSTFMT="$(rustup which rustfmt)"`. In PowerShell run
+`$env:ALE_RUSTFMT = (rustup which rustfmt)`. Launch the editor from that
+shell. See the [IDE guide](ide.md#install-local-tools) for other tools.
+
+The input limit is 512 KiB. The editor rejects output at or above 2 MiB.
+It preserves UTF-8 BOMs, LF or CRLF style and the presence of a final newline.
+Mixed endings and CR-only documents are skipped. A failed tool, timeout,
+language change or stale result leaves the buffer alone. Successful changes
+stay in memory until Save and can be undone with one command.
 
 ## Saving while editing
 

@@ -79,6 +79,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ale-host-tools"
+version = "0.1.0"
+dependencies = [
+ "ale-languages",
+ "libc",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ale-languages"
 version = "0.1.0"
 dependencies = [
@@ -111,6 +121,7 @@ version = "0.1.0"
 dependencies = [
  "ale-editor-core",
  "ale-editor-view",
+ "ale-host-tools",
  "ale-languages",
  "ale-systems-core",
  "git2 0.21.0",
