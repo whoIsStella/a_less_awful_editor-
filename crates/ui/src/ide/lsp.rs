@@ -369,6 +369,25 @@ impl Server {
                 &["--stdio"],
             ),
         };
+        // npm creates shell shims on Windows. Invoke the reviewed JavaScript
+        // entry point directly with Node, so no arguments pass through cmd.exe.
+        if matches!(self, Self::Pyright | Self::TypeScript | Self::Json)
+            && let Some(server) = std::env::var_os(key).map(PathBuf::from)
+        {
+            let ext = server.extension().and_then(|s| s.to_str());
+            if matches!(ext, Some("js" | "mjs" | "cjs"))
+                || (ext.is_none() && (cfg!(windows) || std::env::var_os("ALE_NODE").is_some()))
+            {
+                if !server.is_absolute() || !server.is_file() {
+                    return Err(format!("Set {key} to an absolute Node server entry point."));
+                }
+                let path = server.to_str().ok_or("Invalid Node server path.")?;
+                return Ok((
+                    executable("ALE_NODE", "node")?,
+                    vec![path.into(), "--stdio".into()],
+                ));
+            }
+        }
         let program = executable(key, name)?;
         if *self == Server::RustAnalyzer
             && let Ok(target) = program.canonicalize()
@@ -1692,7 +1711,37 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires pyright, typescript-language-server, TypeScript, gopls and vscode-json-language-server"]
+    #[ignore = "requires vscode-json-language-server"]
+    fn json_server_follows_unsaved_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test document λ.json");
+        let original = r#"{"answer":42}"#;
+        std::fs::write(&file, original).unwrap();
+        let mut client = Client::start(dir.path().into(), Server::Json).unwrap();
+        until(&mut client, |c| c.capabilities.is_some());
+        client
+            .sync(&file, SyntaxLanguage::Json, buffer(original))
+            .unwrap();
+        client
+            .sync(&file, SyntaxLanguage::Json, buffer(r#"{"unsaved":42}"#))
+            .unwrap();
+        client.ask(Feature::Outline, 0).unwrap();
+        until(&mut client, |c| c.request.is_none());
+        assert!(
+            client
+                .results
+                .iter()
+                .any(|r| r.label.contains("unsaved") && r.path == file),
+            "Missing outline for {}: {}",
+            file.display(),
+            client.info
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        client.close().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires pyright, typescript-language-server, TypeScript and gopls"]
     fn additional_servers_follow_unsaved_edits() {
         use SyntaxLanguage::*;
         for (lang, file, source) in [
@@ -1702,7 +1751,6 @@ mod tests {
                 "main.go",
                 "package main\nfunc answer() int { return 42 }\n",
             ),
-            (Json, "data.json", r#"{"answer":42}"#),
             (
                 JavaScript,
                 "main.js",

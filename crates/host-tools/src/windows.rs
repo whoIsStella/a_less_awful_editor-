@@ -23,20 +23,22 @@ unsafe fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
     }
 }
 
-pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, OwnedHandle)> {
+pub(super) fn spawn(command: &mut Command, bounded: bool) -> io::Result<(Child, OwnedHandle)> {
     // SAFETY: Null security attributes and name yield a private, unnamed job.
     let job = unsafe { owned(CreateJobObjectW(std::ptr::null(), std::ptr::null()))? };
-    let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
         BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
-            LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                | JOB_OBJECT_LIMIT_JOB_MEMORY
-                | JOB_OBJECT_LIMIT_PROCESS_TIME,
-            PerProcessUserTimeLimit: 5 * 10_000_000, // 100 ns units
+            LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             ..Default::default()
         },
-        JobMemoryLimit: 1024 * 1024 * 1024,
         ..Default::default()
     };
+    if bounded {
+        limits.BasicLimitInformation.LimitFlags |=
+            JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_PROCESS_TIME;
+        limits.BasicLimitInformation.PerProcessUserTimeLimit = 5 * 10_000_000; // 100 ns units
+        limits.JobMemoryLimit = 1024 * 1024 * 1024;
+    }
     // SAFETY: The job and the correctly typed limits outlive the call.
     if unsafe {
         SetInformationJobObject(
@@ -85,7 +87,7 @@ fn assign_and_resume(child: &Child, job: &OwnedHandle) -> io::Result<()> {
                 ))?;
                 if GetProcessIdOfThread(thread.as_raw_handle()) != child.id() {
                     return Err(io::Error::other(
-                        "Formatter thread no longer belongs to the child",
+                        "Tool thread no longer belongs to the child",
                     ));
                 }
                 return match ResumeThread(thread.as_raw_handle()) {

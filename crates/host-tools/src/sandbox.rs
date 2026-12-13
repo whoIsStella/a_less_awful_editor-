@@ -16,7 +16,8 @@ pub fn extension_server(
     }
     let project = directory.canonicalize().map_err(|e| e.to_string())?;
     let executable = program.canonicalize().map_err(|e| e.to_string())?;
-    if project.parent().is_none() || std::env::home_dir().as_deref() == Some(&project) {
+    let home = std::env::home_dir().map(|path| path.canonicalize().unwrap_or(path));
+    if project.parent().is_none() || home.is_some_and(|h| h.starts_with(&project)) {
         return Err("Choose a project folder below the filesystem root or home directory.".into());
     }
     let mut command = platform(&executable, &project)?;
@@ -129,6 +130,11 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         assert!(extension_server(&exe, &[], Path::new(".")).is_err());
         assert!(extension_server(&exe, &[], exe.ancestors().last().unwrap()).is_err());
+        if let Some(home) = std::env::home_dir() {
+            for broad in home.ancestors() {
+                assert!(extension_server(&exe, &[], broad).is_err());
+            }
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

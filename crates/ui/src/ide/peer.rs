@@ -34,7 +34,15 @@ fn read_message(input: &mut impl BufRead) -> Result<Value, String> {
             if length.is_some() {
                 return Err("Repeated frame length".into());
             }
-            length = val.trim().parse::<usize>().ok();
+            let digits = val.trim();
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("Invalid frame length".into());
+            }
+            length = Some(
+                digits
+                    .parse::<usize>()
+                    .map_err(|_| "Invalid frame length")?,
+            );
         }
     }
     let mut bytes = vec![
@@ -57,7 +65,13 @@ fn write_message(out: &mut impl Write, message: Value) -> std::io::Result<()> {
 /// Only absolute paths can override tools. Do not resolve a relative PATH
 /// entry against a project folder.
 pub(super) fn executable(key: &str, name: &str) -> Result<PathBuf, String> {
-    let usable = |p: &Path| p.is_absolute() && p.is_file();
+    let usable = |p: &Path| {
+        if !p.is_absolute() || !p.is_file() {
+            return false;
+        }
+        // Never execute a .cmd/.bat shim via cmd.exe with project arguments.
+        !cfg!(windows) || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    };
     if let Some(value) = std::env::var_os(key) {
         let p = PathBuf::from(value);
         return usable(&p)
@@ -74,6 +88,8 @@ pub(super) fn executable(key: &str, name: &str) -> Result<PathBuf, String> {
     );
     for dir in dirs {
         let file = dir.join(name);
+        #[cfg(windows)]
+        let file = file.with_extension("exe");
         if usable(&file) {
             return Ok(file);
         }
@@ -129,8 +145,12 @@ impl Peer {
                 use std::os::unix::process::CommandExt;
                 command.process_group(0);
             }
-            let mut child = match command.spawn() {
-                Ok(child) => child,
+            #[cfg(windows)]
+            let started = ale_host_tools::spawn_peer(&mut command);
+            #[cfg(not(windows))]
+            let started = command.spawn().map(|child| (child, ()));
+            let (mut child, _job) = match started {
+                Ok(pair) => pair,
                 Err(e) => {
                     let _ = tx.send(Err(format!("Could not start {}: {e}", program.display())));
                     return;
@@ -218,7 +238,11 @@ mod tests {
     #[test]
     fn disconnected_peer_does_not_leave_a_blocked_writer() {
         let dir = tempfile::tempdir().unwrap();
-        let peer = Peer::start("/usr/bin/true".into(), vec![], dir.path());
+        let peer = Peer::start(
+            std::env::current_exe().unwrap(),
+            vec!["--list".into(), "--exact".into(), "no-such-test".into()],
+            dir.path(),
+        );
         let _ = peer.send(serde_json::json!({"id":1,"method":"initialize"}));
         let result = peer.incoming.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(result.is_err());
@@ -245,6 +269,8 @@ mod tests {
         for input in [
             "Content-Length: 9999999999\r\n\r\n",
             "Content-Length: 5\r\n\r\n{}",
+            "Content-Length: bad\nContent-Length: 2\n\n{}",
+            "Content-Length: +2\n\n{}",
             "Content-Length: 2\nContent-Length: 2\n\n{}",
         ] {
             assert!(read_message(&mut input.as_bytes()).is_err());

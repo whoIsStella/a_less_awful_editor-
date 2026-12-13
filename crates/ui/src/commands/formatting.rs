@@ -24,6 +24,7 @@ impl AppShell {
             return;
         }
         let input = editor.read(cx).text();
+        let epoch = editor.read(cx).document_epoch();
         let revision = editor.read(cx).content_revision();
         let path = self.path.clone();
         self.commands.formatting = true;
@@ -42,6 +43,7 @@ impl AppShell {
                     || shell.path != path
                     || shell.editor.entity_id() != editor.entity_id()
                     || editor.read(cx).syntax_language() != Some(language)
+                    || editor.read(cx).document_epoch() != epoch
                     || editor.read(cx).content_revision() != revision
                     || editor.read(cx).text() != input
                 {
@@ -74,24 +76,31 @@ mod tests {
     use gpui::TestAppContext;
     #[gpui::test]
     fn format_document_is_undoable_and_stale_results_are_discarded(cx: &mut TestAppContext) {
-        if !program(SyntaxLanguage::C).is_file() {
+        let (file, input, expected) = if std::env::var_os("ALE_RUSTFMT").is_some() {
+            ("test.rs", "fn f()->i32{42}", "fn f() -> i32 {\n    42\n}")
+        } else if program(SyntaxLanguage::C).is_file() {
+            (
+                "test.c",
+                "int main(){return 0;}",
+                "int main() { return 0; }",
+            )
+        } else {
             return;
-        }
+        };
         let (shell, cx) = cx.add_window_view(AppShell::new);
         cx.update(|_, cx| {
             shell.update(cx, |s, cx| {
-                s.path = Some("test.c".into());
+                s.path = Some(file.into());
                 cx.notify();
             })
         });
-        let input = "int main(){return 0;}";
         cx.simulate_input(input);
         cx.dispatch_action(FormatDocument);
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert_eq!(
                 shell.read(cx).editor.read(cx).text(),
-                "int main() { return 0; }",
+                expected,
                 "{}",
                 shell.read(cx).status
             )
@@ -108,6 +117,22 @@ mod tests {
         cx.update(|_, cx| {
             let s = shell.read(cx);
             assert_eq!(s.editor.read(cx).text(), "newer");
+            assert!(s.status.contains("discarded"));
+        });
+        // Reopening the same bytes can reuse the previous content revision.
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                let fresh = || ale_editor_core::EditorBuffer::with_text(input);
+                s.editor.update(cx, |e, cx| e.load(fresh(), cx));
+                s.format_document(window, cx);
+                assert!(s.commands.formatting);
+                s.editor.update(cx, |e, cx| e.load(fresh(), cx));
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.editor.read(cx).text(), input);
             assert!(s.status.contains("discarded"));
         });
     }

@@ -9,6 +9,16 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+/// Attach long-lived language and debugging tools to a private Windows job.
+/// The supervisor must hold the handle until the peer exits. Closing the last
+/// handle also terminates helpers that still hold the peer's pipes open.
+#[cfg(windows)]
+pub fn spawn_peer(
+    command: &mut Command,
+) -> std::io::Result<(std::process::Child, std::os::windows::io::OwnedHandle)> {
+    windows::spawn(command, false)
+}
+
 pub fn restrict(command: &mut Command) {
     #[cfg(not(unix))]
     let _ = command;
@@ -59,7 +69,7 @@ pub fn wait_with_timeout(
     #[cfg(not(windows))]
     let mut child = command.spawn().map_err(explain)?;
     #[cfg(windows)]
-    let (mut child, _job) = windows::spawn(command).map_err(explain)?;
+    let (mut child, _job) = windows::spawn(command, true).map_err(explain)?;
     let start = Instant::now();
     loop {
         match child.try_wait() {
