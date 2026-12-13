@@ -2,12 +2,14 @@
 //! or select a project program implicitly.
 mod adapter;
 mod breakpoints;
+mod inspect;
 use super::{
     peer::{Peer, executable},
     *,
 };
 use adapter::Adapter;
 use breakpoints::Group;
+use inspect::{Inspector, Variable};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -99,7 +101,8 @@ struct Session {
     thread: i64,
     frames: Vec<Frame>,
     selected: usize,
-    locals: Vec<String>,
+    inspector: Inspector,
+    threads: Vec<(i64, String)>,
 }
 struct Pending {
     method: &'static str,
@@ -131,7 +134,8 @@ impl Session {
             thread: 0,
             frames: vec![],
             selected: 0,
-            locals: vec![],
+            inspector: Inspector::default(),
+            threads: vec![],
         };
         session.send("initialize", adapter.initialize())?;
         Ok(session)
@@ -202,7 +206,7 @@ impl Session {
             .id;
         self.selected = index;
         self.epoch += 1;
-        self.locals.clear();
+        self.inspector.clear();
         self.send("scopes", json!({"frameId":id}))?;
         for name in watches {
             self.send(
@@ -220,7 +224,8 @@ impl Session {
         self.phase = Phase::Running;
         self.epoch += 1;
         self.frames.clear();
-        self.locals.clear();
+        self.threads.clear();
+        self.inspector.clear();
         Ok(())
     }
 }
@@ -246,18 +251,19 @@ impl Debugger {
         if !path.is_absolute() || !path.is_file() {
             return Err("Select an existing executable or Python file.".into());
         }
-        self.session = Some(Session::start(path, options, adapter_path)?);
+        let session = Session::start(path, options, adapter_path)?;
+        let adapter = session.adapter;
+        self.session = Some(session);
         self.status = "Starting debugger…".into();
         self.output.clear();
         for (path, group) in &mut self.points {
             for value in group.values_mut() {
-                value.status =
-                    if Adapter::for_target(path) == self.session.as_ref().unwrap().adapter {
-                        "pending"
-                    } else {
-                        "other adapter"
-                    }
-                    .into();
+                value.status = if Adapter::for_target(path) == adapter {
+                    "pending"
+                } else {
+                    "other adapter"
+                }
+                .into();
             }
         }
         Ok(())
@@ -341,15 +347,18 @@ impl Debugger {
                     session.phase = Phase::Paused;
                     session.epoch += 1;
                     session.frames.clear();
-                    session.locals.clear();
+                    session.inspector.clear();
+                    session.threads.clear();
                     session.thread = body["threadId"].as_i64().unwrap_or(0);
                     self.status = format!("Paused · {}", body["reason"].as_str().unwrap_or("stop"));
-                    session.send("stackTrace", json!({"threadId":session.thread,"levels":50}))?;
+                    session.send("threads", json!({}))?;
                 }
                 "continued" => {
+                    session.epoch += 1;
+                    session.threads.clear();
                     session.phase = Phase::Running;
                     session.frames.clear();
-                    session.locals.clear();
+                    session.inspector.clear();
                     self.status = "Running".into();
                 }
                 "exited" | "terminated" => {
@@ -382,7 +391,7 @@ impl Debugger {
         };
         if matches!(
             request.method,
-            "stackTrace" | "scopes" | "variables" | "evaluate"
+            "stackTrace" | "scopes" | "variables" | "evaluate" | "threads"
         ) && request.epoch != session.epoch
         {
             return Ok(());
@@ -402,8 +411,20 @@ impl Debugger {
             if request.method == "setBreakpoints" && session.configuring.is_some() {
                 return Err(message);
             }
+            if request.method == "variables" {
+                session
+                    .inspector
+                    .failed(request.args["variablesReference"].as_i64().unwrap_or(0));
+            }
+            if request.method == "threads" && session.phase == Phase::Paused && session.thread != 0
+            {
+                session.receive_threads(&Value::Null)?;
+            }
             if request.method == "evaluate" {
-                session.locals.push(message);
+                session
+                    .inspector
+                    .roots
+                    .push(Variable::new(message, &Value::Null));
             } else {
                 if matches!(request.method, "next" | "stepIn" | "stepOut" | "continue") {
                     session.phase = Phase::Paused;
@@ -461,6 +482,7 @@ impl Debugger {
                     }
                 }
             }
+            "threads" if session.phase == Phase::Paused => session.receive_threads(body)?,
             "threads" if session.phase == Phase::Running => {
                 let id = body["threads"][0]["id"]
                     .as_i64()
@@ -511,18 +533,16 @@ impl Debugger {
                 }
             }
             "variables" => {
-                for v in body["variables"].as_array().into_iter().flatten().take(100) {
-                    session.locals.push(format!(
-                        "{}  =  {}",
-                        v["name"].as_str().unwrap_or("?"),
-                        v["value"].as_str().unwrap_or("?")
-                    ));
-                }
+                let reference = request.args["variablesReference"].as_i64().unwrap_or(0);
+                session.inspector.receive(reference, body);
             }
-            "evaluate" => session.locals.push(format!(
-                "Watch  {} = {}",
-                request.args["expression"].as_str().unwrap_or("?"),
-                body["result"].as_str().unwrap_or("?")
+            "evaluate" => session.inspector.roots.push(Variable::new(
+                format!(
+                    "Watch  {} = {}",
+                    request.args["expression"].as_str().unwrap_or("?"),
+                    body["result"].as_str().unwrap_or("?")
+                ),
+                body,
             )),
             _ => {}
         }
@@ -840,6 +860,26 @@ impl AppShell {
             ));
         }
         if let Some(session) = &state.session {
+            let epoch = session.epoch;
+            for (i, (id, name)) in session.threads.iter().enumerate() {
+                let id = *id;
+                frames = frames.child(
+                    button(("debug-thread", i), format!("Thread {id} · {name}"))
+                        .when(id == session.thread, |b| b.bg(rgb(0x244f49)))
+                        .truncate()
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            let state = &mut s.ide.debugger;
+                            if let Some(session) = state.session.as_mut()
+                                && session.epoch == epoch
+                            {
+                                if let Err(error) = session.select_thread(id) {
+                                    state.status = error;
+                                }
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
             for (i, frame) in session.frames.iter().enumerate() {
                 let path = frame.path.clone();
                 let line = frame.line;
@@ -849,7 +889,9 @@ impl AppShell {
                         .when(i == session.selected, |v| v.bg(rgb(0x30436a)))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             let state = &mut s.ide.debugger;
-                            if let Some(session) = &mut state.session {
+                            if let Some(session) = &mut state.session
+                                && session.epoch == epoch
+                            {
                                 if let Err(e) = session.select(i, &state.watches) {
                                     state.status = e;
                                 }
@@ -863,13 +905,26 @@ impl AppShell {
                         })),
                 );
             }
-            locals = locals.children(
-                session
-                    .locals
-                    .iter()
-                    .cloned()
-                    .map(|line| div().whitespace_normal().child(line)),
-            );
+            for (i, (label, handle)) in session.inspector.rows().into_iter().enumerate() {
+                if let Some(reference) = handle {
+                    locals =
+                        locals.child(button(("variable", i), label).whitespace_normal().on_click(
+                            cx.listener(move |s, _, _, cx| {
+                                let state = &mut s.ide.debugger;
+                                if let Some(session) = state.session.as_mut()
+                                    && session.epoch == epoch
+                                {
+                                    if let Err(error) = session.expand(reference) {
+                                        state.status = error;
+                                    }
+                                    cx.notify();
+                                }
+                            }),
+                        ));
+                } else {
+                    locals = locals.child(div().whitespace_normal().child(label));
+                }
+            }
         }
         pane()
             .child(tools)
@@ -990,7 +1045,7 @@ mod tests {
         until(&mut d, |d| {
             d.session
                 .as_ref()
-                .is_some_and(|s| s.locals.len() >= 2 && s.pending.is_empty())
+                .is_some_and(|s| s.inspector.roots.len() >= 2 && s.pending.is_empty())
         });
         let s = d.session.as_mut().unwrap();
         assert!(s.frames[1].label.contains("main"));
@@ -1000,14 +1055,20 @@ mod tests {
             d.points
         );
         assert!(
-            s.locals.iter().any(|x| x.contains("n  =  5")),
+            s.inspector
+                .roots
+                .iter()
+                .any(|x| x.label.contains("n  =  5")),
             "{:?}",
-            s.locals
+            s.inspector.roots
         );
         assert!(
-            s.locals.iter().any(|x| x.contains("Watch  n = 5")),
+            s.inspector
+                .roots
+                .iter()
+                .any(|x| x.label.contains("Watch  n = 5")),
             "{:?}",
-            s.locals
+            s.inspector.roots
         );
         s.resume("next").unwrap();
         until(&mut d, |d| {
@@ -1219,9 +1280,12 @@ int main(int argc, char **argv) {
         assert_eq!(s.frames[0].path.as_ref(), Some(&helper));
         assert_eq!(s.frames[1].path.as_ref(), Some(&main));
         assert!(
-            s.locals.iter().any(|x| x.contains("Watch  n = 21")),
+            s.inspector
+                .roots
+                .iter()
+                .any(|x| x.label.contains("Watch  n = 21")),
             "{:?}",
-            s.locals
+            s.inspector.roots
         );
         s.resume("next").unwrap();
         until(&mut d, |d| {
@@ -1233,9 +1297,10 @@ int main(int argc, char **argv) {
             d.session
                 .as_ref()
                 .unwrap()
-                .locals
+                .inspector
+                .roots
                 .iter()
-                .any(|x| x.contains("result  =  42"))
+                .any(|x| x.label.contains("result  =  42"))
         );
         d.control(DebugAction::Launch).unwrap();
         until(&mut d, |d| !d.active());
@@ -1271,15 +1336,90 @@ int main(int argc, char **argv) {
             let s = d.session.as_mut().unwrap();
             assert_eq!(s.frames[0].line, line);
             assert!(
-                s.locals
+                s.inspector
+                    .roots
                     .iter()
-                    .any(|v| v.contains(&format!("i  =  {value}"))),
+                    .any(|v| v.label.contains(&format!("i  =  {value}"))),
                 "{:?}",
-                s.locals
+                s.inspector.roots
             );
             assert!(d.output.contains(&format!("index {value}")), "{}", d.output);
             d.control(DebugAction::Launch).unwrap();
         }
+        until(&mut d, |d| !d.active());
+    }
+
+    #[test]
+    #[ignore = "requires debugpy-adapter"]
+    fn python_switches_threads_and_expands_nested_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.py");
+        fs::write(&path,"import threading\nready=threading.Event()\ndone=threading.Event()\ndef work():\n    ready.set()\n    done.wait(15)\nt=threading.Thread(target=work, name='worker')\nt.start()\nready.wait()\nitem={'values':[17, 42]}\ndone.set()\nt.join()\n").unwrap();
+        let mut d = Debugger::default();
+        d.toggle(path.clone(), 11).unwrap();
+        d.launch(path, LaunchOptions::default()).unwrap();
+        let settled = |d: &Debugger| {
+            d.session
+                .as_ref()
+                .is_some_and(|s| s.phase == Phase::Paused && s.pending.is_empty())
+        };
+        until(&mut d, settled);
+        let s = d.session.as_mut().unwrap();
+        let main = s.thread;
+        let worker = s
+            .threads
+            .iter()
+            .find(|(_, n)| n.contains("worker"))
+            .expect("worker thread")
+            .0;
+        let item = s
+            .inspector
+            .roots
+            .iter()
+            .find(|v| v.label.starts_with("item "))
+            .unwrap()
+            .reference;
+        s.expand(item).unwrap();
+        until(&mut d, settled);
+        let s = d.session.as_mut().unwrap();
+        let list = s
+            .inspector
+            .rows()
+            .into_iter()
+            .find(|(text, _)| text.contains("'values'  ="))
+            .unwrap()
+            .1
+            .unwrap();
+        s.expand(list).unwrap();
+        until(&mut d, settled);
+        let s = d.session.as_mut().unwrap();
+        assert!(
+            s.inspector
+                .rows()
+                .iter()
+                .any(|(label, _)| label.contains("1  =  42")),
+            "{:?}",
+            s.inspector.rows()
+        );
+        // Deliver an old reply after switching threads, before polling the
+        // new stack. Debug adapters can reuse references across stops.
+        let late = s.next;
+        s.send("variables", json!({"variablesReference":item}))
+            .unwrap();
+        s.select_thread(worker).unwrap();
+        d.handle(json!({
+            "type":"response", "request_seq":late, "success":true,
+            "body":{"variables":[{"name":"stale","value":"42"}]}
+        }))
+        .unwrap();
+        assert!(d.session.as_ref().unwrap().inspector.rows().is_empty());
+        until(&mut d, settled);
+        let s = d.session.as_mut().unwrap();
+        assert!(s.frames.iter().any(|frame| frame.label.contains("work")));
+        s.select_thread(main).unwrap();
+        until(&mut d, settled);
+        assert_eq!(d.session.as_ref().unwrap().frames[0].line, 11);
+        d.control(DebugAction::Launch).unwrap();
         until(&mut d, |d| !d.active());
     }
 }
