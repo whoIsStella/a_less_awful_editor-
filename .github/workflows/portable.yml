@@ -1,0 +1,38 @@
+name: Portable editor tests
+
+on:
+  push:
+    branches: [main, development, 'codex/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    name: Editor core and language tools (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test portable crates
+        run: cargo test --locked -p ale-editor-core -p ale-languages
+      - name: Check responsiveness
+        shell: bash
+        env:
+          ALE_ENFORCE_PERF: '1'
+        run: cargo bench --locked -p ale-editor-core --bench responsiveness > timings.csv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: timings-${{ matrix.os }}
+          path: timings.csv
+          retention-days: 14
