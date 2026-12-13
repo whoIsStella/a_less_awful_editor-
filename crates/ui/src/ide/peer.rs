@@ -201,6 +201,16 @@ impl Peer {
 mod tests {
     use super::*;
     #[test]
+    fn disconnected_peer_does_not_leave_a_blocked_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = Peer::start("/usr/bin/true".into(), vec![], dir.path());
+        let _ = peer.send(serde_json::json!({"id":1,"method":"initialize"}));
+        let result = peer.incoming.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(result.is_err());
+        drop(peer);
+    }
+
+    #[test]
     fn nonexistent_tool_reports_failure_and_disconnect() {
         let dir = tempfile::tempdir().unwrap();
         let peer = Peer::start(dir.path().join("no-tool"), vec![], dir.path());

@@ -20,6 +20,7 @@ pub(crate) enum Feature {
     Hover,
     Definition,
     References,
+    Outline,
 }
 impl Feature {
     fn names(self) -> (&'static str, &'static str) {
@@ -27,6 +28,7 @@ impl Feature {
             Self::Complete => ("completion", "completionProvider"),
             Self::Hover => ("hover", "hoverProvider"),
             Self::Definition => ("definition", "definitionProvider"),
+            Self::Outline => ("documentSymbol", "documentSymbolProvider"),
             Self::References => ("references", "referencesProvider"),
         }
     }
@@ -97,6 +99,41 @@ impl Document {
         let a = self.offset(&r["start"])?;
         let b = self.offset(&r["end"])?;
         (a <= b).then_some(a..b)
+    }
+}
+
+fn outline(symbols: &Value, doc: &Url, depth: usize, results: &mut Vec<Location>) {
+    if depth > 16 {
+        return;
+    }
+    for symbol in symbols.as_array().into_iter().flatten() {
+        if results.len() >= 250 {
+            return;
+        }
+        let location = &symbol["location"];
+        let range = symbol
+            .get("selectionRange")
+            .or_else(|| symbol.get("range"))
+            .unwrap_or(&location["range"]);
+        if let Some(name) = symbol["name"].as_str()
+            && let Some(line) = range["start"]["line"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok()?.checked_add(1))
+            && let Some(column) = range["start"]["character"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok()?.checked_add(1))
+            && let Ok(path) = doc.to_file_path()
+            && (location["uri"].is_null() || location["uri"] == doc.as_str())
+        {
+            let indent = "  ".repeat(depth);
+            results.push(Location {
+                label: format!("{indent}{name}    ·    {line}:{column}"),
+                path,
+                line,
+                column,
+            });
+        }
+        outline(&symbol["children"], doc, depth + 1, results);
     }
 }
 
@@ -212,7 +249,7 @@ impl Client {
         let peer = Peer::start(program, args, &root);
         peer.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
             "processId":std::process::id(),"rootUri":uri.as_str(),"workspaceFolders":[{"uri":uri.as_str(),"name":"workspace"}],
-            "capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"publishDiagnostics":{"versionSupport":true},"completion":{"completionItem":{"snippetSupport":false}}}}
+            "capabilities":{"general":{"positionEncodings":["utf-16"]},"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"publishDiagnostics":{"versionSupport":true},"completion":{"completionItem":{"snippetSupport":false}}}}
         }}))?;
         Ok(Self {
             peer,
@@ -301,6 +338,9 @@ impl Client {
             .as_ref()
             .ok_or("Open a matching source file inside the server workspace.")?;
         let mut params = json!({"textDocument":{"uri":doc.uri.as_str()},"position":doc.position(caret).ok_or("Invalid cursor")?});
+        if feature == Feature::Outline {
+            params = json!({"textDocument":{"uri":doc.uri.as_str()}});
+        }
         if feature == Feature::References {
             params["context"] = json!({"includeDeclaration":true});
         }
@@ -408,6 +448,11 @@ impl Client {
                                 content.to_string()
                             }
                         });
+                }
+                Feature::Outline => {
+                    self.results.clear();
+                    outline(result, &doc.uri, 0, &mut self.results);
+                    self.info = format!("{} document symbols (up to 250)", self.results.len());
                 }
                 Feature::References | Feature::Definition => {
                     self.results = result
@@ -595,6 +640,13 @@ impl AppShell {
         let current = stamp(&self.editor, cx);
         let focused =
             self.editor.read(cx).focus_handle(cx).is_focused(window) && !self.systems_active;
+        if client.request.is_some_and(|(_, feature, caret, _)| {
+            feature == Feature::Complete && (current.caret != caret || !focused)
+        }) {
+            client.request = None;
+            client.info.clear();
+            changed = true;
+        }
         if let Some((at, origin)) = &state.pending_auto
             && at.elapsed() >= Duration::from_millis(220)
         {
@@ -734,6 +786,17 @@ impl AppShell {
         if modifiers.shift || modifiers.alt || modifiers.secondary() {
             return;
         }
+        if event.keystroke.key == "escape" {
+            self.ide.language.pending_auto = None;
+            if let Some(client) = &mut self.ide.language.client
+                && client
+                    .request
+                    .is_some_and(|(_, f, _, _)| f == Feature::Complete)
+            {
+                client.request = None;
+                client.info.clear();
+            }
+        }
         let Some(p) = &mut self.ide.language.popup else {
             return;
         };
@@ -826,6 +889,7 @@ impl AppShell {
             (Feature::Hover, "Hover"),
             (Feature::Definition, "Definition"),
             (Feature::References, "References"),
+            (Feature::Outline, "Outline"),
         ] {
             toolbar = toolbar.child(
                 button(label, label)
@@ -899,6 +963,19 @@ mod tests {
     fn buffer(text: &str) -> TextSnapshot {
         ale_editor_core::EditorBuffer::with_text(text).text_snapshot()
     }
+    #[test]
+    fn outline_supports_flat_and_hierarchical_locations() {
+        let uri = Url::parse("file:///test.rs").unwrap();
+        let pos = json!({"start":{"line":2,"character":4}});
+        let entries = json!([{"name":"Item","selectionRange":pos,"children":[{"name":"new","selectionRange":pos}]},
+            {"name":"main","location":{"uri":uri.as_str(),"range":pos}}]);
+        let mut results = vec![];
+        outline(&entries, &uri, 0, &mut results);
+        assert_eq!(results.len(), 3);
+        assert!(results[1].label.starts_with("  new"));
+        assert_eq!((results[2].line, results[2].column), (3, 5));
+    }
+
     #[test]
     fn utf16_positions_reject_split_surrogates_and_invalid_edits() {
         let doc = Document {
@@ -990,9 +1067,31 @@ mod tests {
                 assert_ne!(c.info, "stale");
                 until(&mut c, |c| c.request.is_none());
                 assert!(!c.results.is_empty(), "{}", c.info);
+                c.ask(Feature::Outline, 0).unwrap();
+                until(&mut c, |c| c.request.is_none());
+                assert!(
+                    c.results.iter().any(|l| l.label.contains("answer")),
+                    "{}",
+                    c.info
+                );
+                c.ask(Feature::References, good.len() - 6).unwrap();
+                until(&mut c, |c| c.request.is_none());
+                assert!(c.results.len() >= 2, "{}", c.info);
+                assert!(c.diagnostics.is_empty());
             } else {
-                c.sync(&path, lang, buffer("fn main() { let y = 2; }"))
-                    .unwrap();
+                c.sync(
+                    &path,
+                    lang,
+                    buffer("fn main() { let y = 2; }\nfn unsaved() {}"),
+                )
+                .unwrap();
+                c.ask(Feature::Outline, 0).unwrap();
+                until(&mut c, |c| c.request.is_none());
+                assert!(
+                    c.results.iter().any(|l| l.label.contains("unsaved")),
+                    "{}",
+                    c.info
+                );
             }
             c.close().unwrap();
             assert!(c.document.is_none());

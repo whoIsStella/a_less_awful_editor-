@@ -74,6 +74,7 @@ actions!(
         StepOut,
         DebugStop,
         WatchSelection,
+        DocumentOutline,
         SymbolDefinition,
         SymbolReferences,
         SymbolHover,
@@ -1008,6 +1009,9 @@ impl Render for AppShell {
             }))
             .on_action(cx.listener(|s, _: &CompleteWord, w, cx| {
                 s.language_request(ide::Feature::Complete, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &DocumentOutline, w, cx| {
+                s.language_request(ide::Feature::Outline, w, cx)
             }))
             .on_action(cx.listener(|s, _: &SymbolDefinition, w, cx| {
                 s.language_request(ide::Feature::Definition, w, cx)

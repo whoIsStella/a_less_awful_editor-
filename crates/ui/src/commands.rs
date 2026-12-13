@@ -141,6 +141,11 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
         3 => vec![
             ("Start Language Server", "", StartLanguage),
             ("Autocomplete", "Ctrl+Space", Symbol(ide::Feature::Complete)),
+            (
+                "Document Outline",
+                "Ctrl+Alt+O",
+                Symbol(ide::Feature::Outline),
+            ),
             ("Go to Definition", "F12", Symbol(ide::Feature::Definition)),
             (
                 "Find References",

@@ -3,11 +3,12 @@ mod cli;
 mod reuse;
 
 use ale_ui::{
-    AppShell, Close, CommandPalette, CompleteWord, DebugLaunch, DebugPause, DebugStop, Find,
-    FindNext, FindPrevious, FindWorkspace, FocusEditor, FocusTerminal, FormatDocument, GoToLine,
-    InspectBinary, NewDocument, NextDocument, Open, OpenFolder, OpenMenu, QuickOpen, Quit, Save,
-    SaveAs, ShowAssembly, ShowBytes, ShowEditor, ShowOverview, StepInto, StepOut, StepOver,
-    SymbolDefinition, SymbolHover, SymbolReferences, ToggleBreakpoint, TogglePanels,
+    AppShell, Close, CommandPalette, CompleteWord, DebugLaunch, DebugPause, DebugStop,
+    DocumentOutline, Find, FindNext, FindPrevious, FindWorkspace, FocusEditor, FocusTerminal,
+    FormatDocument, GoToLine, InspectBinary, NewDocument, NextDocument, Open, OpenFolder, OpenMenu,
+    QuickOpen, Quit, Save, SaveAs, ShowAssembly, ShowBytes, ShowEditor, ShowOverview, StepInto,
+    StepOut, StepOver, SymbolDefinition, SymbolHover, SymbolReferences, ToggleBreakpoint,
+    TogglePanels,
 };
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
@@ -84,6 +85,7 @@ fn main() {
             KeyBinding::new(&format!("{modifier}-shift-p"), CommandPalette, None),
             KeyBinding::new("alt-shift-f", FormatDocument, None),
             KeyBinding::new(&format!("{modifier}-space"), CompleteWord, None),
+            KeyBinding::new(&format!("{modifier}-alt-o"), DocumentOutline, None),
             KeyBinding::new("f12", SymbolDefinition, None),
             KeyBinding::new("shift-f12", SymbolReferences, None),
             KeyBinding::new(&format!("{modifier}-shift-h"), SymbolHover, None),
