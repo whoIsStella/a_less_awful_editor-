@@ -446,7 +446,7 @@ impl AppShell {
         self.show_editor(window, cx);
         if saved.active_pane == "terminal" && self.panels_visible && self.panel == Panel::Terminal {
             self.session.active_pane = "terminal".into();
-            self.session.terminal_focus.focus(window);
+            self.session.terminal_focus.focus(window, cx);
         }
         self.status = if self.session.conflicts.is_empty() {
             "Workspace session restored.".into()

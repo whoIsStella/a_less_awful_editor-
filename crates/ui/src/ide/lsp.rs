@@ -991,7 +991,7 @@ impl AppShell {
             return;
         }
         let current = stamp(&self.editor, cx);
-        view.focus_handle(cx).focus(window);
+        view.focus_handle(cx).focus(window, cx);
         let sync = self.sync_language(cx);
         let state = &mut self.ide.language;
         state.popup = None;
@@ -1009,7 +1009,7 @@ impl AppShell {
         }
         if let Err(message) = result {
             if feature == Feature::Complete {
-                let choices = local(&view.text(), current.caret);
+                let choices = local(&self.editor.read(cx).text(), current.caret);
                 if !choices.is_empty() {
                     state.popup = Some(Popup {
                         stamp: current,
@@ -1063,7 +1063,7 @@ impl AppShell {
     ) {
         self.check_popup(window, cx);
         let modifiers = event.keystroke.modifiers;
-        if modifiers.shift || modifiers.alt || modifiers.secondary() {
+        if modifiers.shift || modifiers.alt || modifiers.secondary(cx) {
             return;
         }
         if event.keystroke.key == "escape" {

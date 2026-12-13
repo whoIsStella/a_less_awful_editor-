@@ -38,7 +38,7 @@ has_saved() { cmp -s "$file" "$HOME/expected"; }
 has_quit() { ! kill -0 "$app" 2>/dev/null; }
 launch() {
     echo "Opening test document"
-    target/debug/a-less-awful-editor --text "$file" &
+    "${CARGO_TARGET_DIR:-target}/debug/a-less-awful-editor" --text "$file" &
     app=$!
     wait_for title_is example.py
     xdotool windowsize "$(xdotool getactivewindow)" 920 650

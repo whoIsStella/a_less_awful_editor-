@@ -114,7 +114,7 @@ impl AppShell {
             .input
             .read(cx)
             .focus_handle(cx)
-            .focus(window);
+            .focus(window, cx);
         cx.spawn(async move |this, cx| {
             loop {
                 if cancel.load(Ordering::Relaxed) {

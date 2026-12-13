@@ -14,9 +14,9 @@ impl AppShell {
         if self.systems_active
             && let Some(workbench) = &self.workbench
         {
-            workbench.read(cx).focus_handle(cx).focus(window);
+            workbench.read(cx).focus_handle(cx).focus(window, cx);
         } else {
-            self.editor.read(cx).focus_handle(cx).focus(window);
+            self.editor.read(cx).focus_handle(cx).focus(window, cx);
         }
     }
 

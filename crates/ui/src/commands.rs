@@ -300,14 +300,14 @@ impl AppShell {
         self.commands.palette.visible = false;
         self.commands.menu = Some(index);
         self.commands.selected = 0;
-        self.commands.focus.focus(window);
+        self.commands.focus.focus(window, cx);
         cx.notify();
     }
     pub(super) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commands.palette.visible = false;
         self.commands.menu = None;
         if let Some(focus) = self.commands.return_focus.take() {
-            focus.focus(window);
+            focus.focus(window, cx);
         } else {
             self.focus_active(window, cx);
         }
@@ -333,7 +333,11 @@ impl AppShell {
             });
         }
         self.commands.bar = Some(bar);
-        self.commands.input.read(cx).focus_handle(cx).focus(window);
+        self.commands
+            .input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
         cx.notify();
     }
     pub(super) fn run_command_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -164,7 +164,7 @@ impl AppShell {
             .query
             .read(cx)
             .focus_handle(cx)
-            .focus(window);
+            .focus(window, cx);
         cx.notify();
     }
 
@@ -908,7 +908,7 @@ impl AppShell {
             .w(px(330.0))
             .max_w(gpui::relative(0.5))
             .min_w_0()
-            .flex_shrink()
+            .flex_shrink(1.0)
             .bg(rgb(0x15191f))
             .child(
                 div()

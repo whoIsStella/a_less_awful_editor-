@@ -10,8 +10,25 @@ permissions:
   contents: read
 
 jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0
+      - name: Block RustSec vulnerabilities and unsound dependencies
+        run: cargo audit --deny unsound
+
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
 
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +39,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential clang cmake binutils nasm libasound2-dev libfontconfig-dev \
+            build-essential clang cmake binutils nasm libasound2-dev libfontconfig-dev libfreetype-dev \
             libglib2.0-dev libssl-dev libvulkan1 libwayland-dev \
             libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev clangd lldb clang-format \
             zlib1g-dev bubblewrap mesa-vulkan-drivers xvfb xauth openbox xdotool x11-utils dbus-x11

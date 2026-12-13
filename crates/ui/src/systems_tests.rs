@@ -311,7 +311,7 @@ fn command_input_enter_runs_without_inserting_a_newline(cx: &mut TestAppContext)
     cx.update(|window, cx| {
         workbench.update(cx, |workbench, cx| {
             workbench.command = Command::Go;
-            workbench.input.read(cx).focus_handle(cx).focus(window);
+            workbench.input.read(cx).focus_handle(cx).focus(window, cx);
         });
     });
     cx.simulate_input("@5");
@@ -335,14 +335,14 @@ fn composition_and_focus_notifications_keep_preview_but_content_edits_clear_it(
     });
     cx.update(|window, cx| {
         let input = workbench.read(cx).input.clone();
-        input.read(cx).focus_handle(cx).focus(window);
+        input.read(cx).focus_handle(cx).focus(window, cx);
         input.update(cx, |input, cx| {
             // Native focus/composition transitions can unmark unchanged text.
             input.unmark_text(window, cx);
         });
     });
     cx.simulate_keystrokes("left right");
-    cx.update(|window, cx| workbench.read(cx).focus_handle(cx).focus(window));
+    cx.update(|window, cx| workbench.read(cx).focus_handle(cx).focus(window, cx));
     cx.write_to_clipboard(ClipboardItem::new_string("90".into()));
     cx.run_until_parked();
     update(&workbench, cx, |workbench, cx| {

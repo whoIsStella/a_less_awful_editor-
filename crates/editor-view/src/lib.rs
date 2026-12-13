@@ -10,8 +10,8 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
     IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, Render, ScrollWheelEvent, ShapedLine, Style, TextRun, UTF16Selection, Window,
-    div, fill, point, prelude::*, px, relative, rgb, size,
+    Pixels, Point, Render, ScrollEvent, ShapedLine, Style, TextRun, UTF16Selection, Window, div,
+    fill, point, prelude::*, px, relative, rgb, size,
 };
 
 #[derive(Clone, Copy)]
@@ -287,7 +287,7 @@ impl EditorView {
     fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key: &str = event.keystroke.key.as_ref();
         let modifiers = event.keystroke.modifiers;
-        let command = modifiers.secondary();
+        let command = modifiers.secondary(cx);
         if self.gutter > 0.0 && self.marked.is_none() {
             let cursor = match (command, modifiers.alt, modifiers.shift, key) {
                 (true, true, false, "up") => Some(AddCursor::Above),
@@ -424,7 +424,7 @@ impl EditorView {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         self.finish_composition();
         if let Some(offset) = self.offset_at(event.position) {
             if event.modifiers.alt && self.gutter > 0.0 {
@@ -451,7 +451,7 @@ impl EditorView {
         self.selecting = false;
     }
 
-    fn scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(LINE_HEIGHT));
         self.scroll_y = (self.scroll_y - f32::from(delta.y)).max(0.0);
         self.scroll_x = (self.scroll_x - f32::from(delta.x)).max(0.0);
@@ -492,7 +492,7 @@ impl Render for EditorView {
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
-            .on_scroll_wheel(cx.listener(Self::scroll))
+            .on_scroll(cx.listener(Self::scroll))
             .child(EditorElement {
                 editor: cx.entity(),
             })
@@ -662,13 +662,6 @@ fn expand_tabs(text: &str) -> (String, Vec<usize>) {
 
 struct EditorElement {
     editor: Entity<EditorView>,
-}
-
-impl IntoElement for EditorElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for EditorElement {
@@ -884,7 +877,14 @@ impl Element for EditorElement {
                             ));
                         }
                     }
-                    if let Err(error) = row.text.paint(row.origin, px(LINE_HEIGHT), window, cx) {
+                    if let Err(error) = row.text.paint(
+                        row.origin,
+                        px(LINE_HEIGHT),
+                        gpui::TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    ) {
                         eprintln!("editor text paint failed: {error}");
                     }
                     for range in &diagnostics {
@@ -944,6 +944,8 @@ impl Element for EditorElement {
                     if let Err(error) = row.number.paint(
                         point(bounds.left() + px(6.0), row.origin.y),
                         px(LINE_HEIGHT),
+                        gpui::TextAlign::Left,
+                        None,
                         window,
                         cx,
                     ) {
@@ -984,7 +986,7 @@ mod interaction_tests {
     fn multi_caret_native_input_and_history(cx: &mut TestAppContext) {
         let (editor, cx) = cx.add_window_view(|w, cx| {
             let view = EditorView::new("cat cat", cx);
-            view.focus.focus(w);
+            view.focus.focus(w, cx);
             view
         });
         cx.simulate_keystrokes("secondary-d secondary-d");
@@ -1000,7 +1002,7 @@ mod interaction_tests {
     fn scrolling_beyond_200_lines_caret_reveal_and_resize(cx: &mut TestAppContext) {
         let (editor, cx) = cx.add_window_view(|window, cx| {
             let view = EditorView::new(&"line\r\n".repeat(500), cx);
-            view.focus.focus(window);
+            view.focus.focus(window, cx);
             view
         });
         cx.simulate_keystrokes("secondary-end");
@@ -1017,11 +1019,12 @@ mod interaction_tests {
         cx.update(|window, cx| {
             editor.update(cx, |editor, cx| {
                 editor.scroll(
-                    &ScrollWheelEvent {
+                    &ScrollEvent {
                         position: point(px(100.0), px(100.0)),
                         delta: ScrollDelta::Pixels(point(px(0.0), px(5000.0))),
                         modifiers: Default::default(),
                         touch_phase: TouchPhase::Moved,
+                        source: gpui::ScrollSource::Pointer,
                     },
                     window,
                     cx,
@@ -1053,7 +1056,7 @@ mod interaction_tests {
     fn native_composition_utf16_commit_undo_and_document_replacement(cx: &mut TestAppContext) {
         let (editor, cx) = cx.add_window_view(|window, cx| {
             let view = EditorView::new("", cx);
-            view.focus.focus(window);
+            view.focus.focus(window, cx);
             view
         });
         cx.update(|window, cx| {

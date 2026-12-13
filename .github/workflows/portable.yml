@@ -77,7 +77,7 @@ jobs:
         run: |
           flags=()
           if [[ "$RUNNER_OS" == macOS ]] && ! xcrun -sdk macosx metal --version; then
-            flags+=(--features gpui/runtime_shaders)
+            flags+=(--features gpui_platform/runtime_shaders)
           fi
           cargo build --locked -p a-less-awful-editor "${flags[@]}"
           cargo test --locked -p a-less-awful-editor -p ale-editor-view "${flags[@]}"

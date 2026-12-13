@@ -208,7 +208,7 @@ impl AppShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::watch_tool_exit(cx);
         let editor = cx.new(|cx| EditorView::new("", cx));
-        editor.read(cx).focus_handle(cx).focus(window);
+        editor.read(cx).focus_handle(cx).focus(window, cx);
         cx.observe(&editor, |this, _, cx| {
             this.schedule_session_checkpoint(cx);
             cx.notify();
@@ -871,7 +871,7 @@ impl AppShell {
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             self.terminal = Some(cx.new(|cx| terminal::Terminal::new(directory, window, cx)));
         } else if let Some(terminal) = &self.terminal {
-            terminal.read(cx).focus_handle(cx).focus(window);
+            terminal.read(cx).focus_handle(cx).focus(window, cx);
         }
 
         cx.notify();
@@ -1724,7 +1724,7 @@ mod tests {
                 .editor
                 .read(cx)
                 .focus_handle(cx)
-                .focus(window)
+                .focus(window, cx)
         });
         cx.simulate_keystrokes("ctrl-s");
         cx.run_until_parked();

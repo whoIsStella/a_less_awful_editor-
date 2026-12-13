@@ -161,7 +161,7 @@ impl AppShell {
         palette.input.update(cx, |input, cx| {
             input.load(ale_editor_core::EditorBuffer::new(), cx)
         });
-        palette.input.read(cx).focus_handle(cx).focus(window);
+        palette.input.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
