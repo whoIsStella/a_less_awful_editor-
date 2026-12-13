@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   portable:
-    name: Editor core and language tools (${{ matrix.os }})
+    name: Portable crates and benchmarks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Test portable crates
-        run: cargo test --locked -p ale-editor-core -p ale-languages
+        run: cargo test --locked --lib -p ale-editor-core -p ale-languages -p ale-systems-core
       - name: Check responsiveness
         shell: bash
         env:
@@ -36,3 +36,34 @@ jobs:
           name: timings-${{ matrix.os }}
           path: timings.csv
           retention-days: 14
+
+  desktop:
+    name: Desktop build and CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build native application
+        shell: bash
+        run: |
+          flags=()
+          if [[ "$RUNNER_OS" == macOS ]] && ! xcrun -sdk macosx metal --version; then
+            flags+=(--features gpui/runtime_shaders)
+          fi
+          cargo build --locked -p a-less-awful-editor "${flags[@]}"
+      - name: Check command-line entry point
+        shell: bash
+        run: |
+          target/debug/a-less-awful-editor --help > help.txt
+          grep -F 'Usage: a-less-awful-editor' help.txt
