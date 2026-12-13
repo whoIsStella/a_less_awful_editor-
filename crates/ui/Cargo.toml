@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 gpui.workspace = true
+git2 = { version = "0.20", default-features = false }
+url = "2"
 ale-editor-core.workspace = true
 ale-editor-view.workspace = true
 ale-systems-core.workspace = true

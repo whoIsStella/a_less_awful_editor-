@@ -61,6 +61,7 @@ enum Command {
     PreviousMatch,
     Line,
     Files,
+    Git,
     Refresh,
     Output,
     Panels,
@@ -128,6 +129,7 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
             ("Command Palette…", "Ctrl+Shift+P", Palette),
             ("Files Sidebar", "", Files),
             ("Refresh Files", "", Refresh),
+            ("Git Changes", "", Git),
             ("Output", "", Output),
             ("Toggle Bottom Panel", "Ctrl+B", Panels),
             ("Focus Editor", "Ctrl+Alt+E", Editor),
@@ -374,6 +376,7 @@ impl AppShell {
             FindWorkspace => self.show_workspace_search(window, cx),
             NextMatch => self.find_match(false, cx),
             PreviousMatch => self.find_match(true, cx),
+            Git => self.git_refresh(cx),
             Files => {
                 self.explorer_visible = !self.explorer_visible;
                 self.schedule_session_checkpoint(cx);

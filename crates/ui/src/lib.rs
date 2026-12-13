@@ -3,6 +3,7 @@ mod decompiler;
 mod documents;
 mod explorer;
 mod host_tool;
+mod ide;
 mod multi_open;
 mod persistence;
 pub mod prompts;
@@ -92,6 +93,7 @@ enum Intent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
+    Git,
     Terminal,
     Output,
 }
@@ -99,6 +101,7 @@ enum Panel {
 impl Panel {
     fn label(self) -> &'static str {
         match self {
+            Self::Git => "GIT",
             Self::Terminal => "TERMINAL",
             Self::Output => "OUTPUT",
         }
@@ -106,6 +109,7 @@ impl Panel {
 
     fn message(self) -> &'static str {
         match self {
+            Self::Git => "",
             Self::Terminal => "Select Terminal to start a shell.",
             Self::Output => "Open: Ctrl+O | Find: Ctrl+F | Go to line: Ctrl+G | Menus: F10",
         }
@@ -118,6 +122,7 @@ pub struct AppShell {
     document_order: Vec<gpui::EntityId>,
     quit_approvals: Vec<(gpui::EntityId, u64)>,
     commands: commands::CommandState,
+    ide: ide::Ide,
     session: session_ui::SessionState,
     quick_open: quick_open::FilePicker,
     workspace_search: workspace_search_ui::SearchState,
@@ -262,6 +267,7 @@ impl AppShell {
             documents: Vec::new(),
             quit_approvals: Vec::new(),
             commands,
+            ide: Default::default(),
             session: session_ui::SessionState::new(cx),
             quick_open,
             workspace_search,
@@ -884,7 +890,12 @@ impl Render for AppShell {
             (
                 text_name.clone(),
                 text_dirty,
-                format!("Ln {}, Col {}", position.line + 1, position.column + 1),
+                format!(
+                    "Ln {}, Col {}    {} cursor(s)",
+                    position.line + 1,
+                    position.column + 1,
+                    self.editor.read(cx).cursor_count()
+                ),
             )
         };
         window.set_window_title(&format!(
@@ -894,20 +905,21 @@ impl Render for AppShell {
         ));
         // Keep room for the binary command bar, an expanded Details section,
         // and several data rows when the optional placeholder panel is open.
-        let panel_height = if self.panel == Panel::Terminal {
+        let panel_height = if self.panel != Panel::Output {
             (window.viewport_size().height * 0.4).clamp(px(180.0), px(400.0))
         } else if self.systems_active {
             (window.viewport_size().height - px(420.0)).clamp(px(28.0), px(104.0))
         } else {
             px(104.0)
         };
-        let tabs = [Panel::Terminal, Panel::Output]
+        let tabs = [Panel::Terminal, Panel::Output, Panel::Git]
             .into_iter()
             .map(|panel| {
                 let active = panel == self.panel;
                 let label = match panel {
                     Panel::Terminal => "Terminal",
                     Panel::Output => "Output",
+                    Panel::Git => "Git",
                 };
                 div()
                     .id(panel.label())
@@ -924,6 +936,9 @@ impl Render for AppShell {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.panel = panel;
                         this.schedule_session_checkpoint(cx);
+                        if panel == Panel::Git {
+                            this.git_refresh(cx);
+                        }
                         if panel == Panel::Terminal {
                             this.show_terminal(window, cx);
                         }
@@ -1171,7 +1186,10 @@ impl Render for AppShell {
                                     )
                                 })
                         }))
-                        .when(self.panel != Panel::Terminal, |view| {
+                        .when(self.panel == Panel::Git, |v| {
+                            v.child(div().flex_1().min_h_0().child(self.git_view(cx)))
+                        })
+                        .when(self.panel == Panel::Output, |view| {
                             view.child(
                                 div()
                                     .id("panel-message")

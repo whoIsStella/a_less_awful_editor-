@@ -96,6 +96,7 @@ dependencies = [
  "ale-editor-core",
  "ale-editor-view",
  "ale-systems-core",
+ "git2",
  "globset",
  "gpui",
  "ignore",
@@ -106,6 +107,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "url",
  "vt100",
 ]
 
