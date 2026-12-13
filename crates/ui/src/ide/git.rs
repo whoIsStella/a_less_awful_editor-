@@ -37,6 +37,7 @@ struct Change {
     old: PathBuf,
     staged: bool,
     status: Delta,
+    modes: (git2::FileMode, git2::FileMode),
     revision: Option<git2::Oid>,
     patch: Option<Vec<u8>>,
     hunks: Vec<Vec<String>>,
@@ -89,6 +90,7 @@ fn change(diff: &Diff, index: usize, staged: bool) -> Result<Change> {
             .to_owned(),
         staged,
         status: delta.status(),
+        modes: (delta.old_file().mode(), delta.new_file().mode()),
         revision: None,
         patch: None,
         hunks: Vec::new(),
@@ -101,7 +103,11 @@ fn change(diff: &Diff, index: usize, staged: bool) -> Result<Change> {
         Delta::Modified | Delta::Added | Delta::Deleted | Delta::Untracked | Delta::Renamed
     ) || patch.num_hunks() > 500
         || patch.size(true, true, true) > 1024 * 1024
-        || (patch.num_hunks() == 0 && !matches!(file.status, Delta::Renamed))
+        || (patch.num_hunks() == 0
+            && file.status != Delta::Renamed
+            && (file.modes.0 == file.modes.1
+                || delta.new_file().is_binary()
+                || delta.old_file().is_binary()))
         || [delta.new_file(), delta.old_file()]
             .iter()
             .any(|file| matches!(file.mode(), git2::FileMode::Link | git2::FileMode::Commit))
@@ -484,6 +490,20 @@ impl AppShell {
                         }),
                     ));
                 }
+                if file.modes.0 != file.modes.1 {
+                    let mode = |m: git2::FileMode| {
+                        if m == git2::FileMode::Unreadable {
+                            "absent".to_string()
+                        } else {
+                            format!("{:o}", u32::from(m))
+                        }
+                    };
+                    preview = preview.child(format!(
+                        "File mode  {} → {}",
+                        mode(file.modes.0),
+                        mode(file.modes.1)
+                    ));
+                }
                 if file.status == Delta::Renamed {
                     preview =
                         preview.child(format!("{} → {}", file.old.display(), file.path.display()));
@@ -493,7 +513,9 @@ impl AppShell {
                     preview = preview.child(
                         bar()
                             .when(
-                                file.revision.is_none() && file.status == Delta::Modified,
+                                file.revision.is_none()
+                                    && file.status == Delta::Modified
+                                    && file.modes.0 == file.modes.1,
                                 |b| {
                                     b.child(
                                         button(("git-hunk", i), format!("{label} hunk")).on_click(
@@ -804,5 +826,69 @@ mod tests {
         assert!(query(root, Request::Apply(initial.files[0].clone(), None)).is_err());
         assert_eq!(git(root, &["show", ":src.c"]), "staged\n");
         assert_eq!(fs::read_to_string(path).unwrap(), "working\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stage_file_mode_and_empty_files_without_touching_contents() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init"]);
+        git(root, &["config", "core.filemode", "true"]);
+        let path = root.join("hello");
+        fs::write(&path, "hello\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        git(root, &["add", "."]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.org",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "base",
+            ],
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join("empty"), "").unwrap();
+        fs::write(root.join("binary"), b"a\0b").unwrap();
+        let report = query(root, Request::Changes).unwrap();
+        assert!(
+            report
+                .files
+                .iter()
+                .find(|f| f.path == Path::new("binary"))
+                .unwrap()
+                .patch
+                .is_none()
+        );
+        for name in ["hello", "empty"] {
+            let file = report
+                .files
+                .iter()
+                .find(|f| f.path == Path::new(name))
+                .unwrap();
+            assert!(file.patch.is_some(), "{file:?}");
+            let report = query(root, Request::Apply(file.clone(), None)).unwrap();
+            let staged = report
+                .files
+                .iter()
+                .find(|f| f.path == Path::new(name) && f.staged)
+                .unwrap();
+            assert!(git(root, &["diff", "--cached", "--summary"]).contains(name));
+            query(root, Request::Apply(staged.clone(), None)).unwrap();
+            assert!(git(root, &["diff", "--cached", "--summary"]).is_empty());
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read_to_string(root.join("empty")).unwrap(), "");
     }
 }
