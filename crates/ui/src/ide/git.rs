@@ -695,6 +695,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         git(root, &["init"]);
+        git(root, &["config", "core.autocrlf", "false"]);
         let path = root.join("hello world.c");
         let base = (0..30).map(|i| format!("line {i}\n")).collect::<String>();
         fs::write(&path, &base).unwrap();
@@ -780,6 +781,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         git(root, &["init"]);
+        git(root, &["config", "core.autocrlf", "false"]);
         assert!(query(root, Request::History(None)).is_err());
         let path = root.join("src.c");
         for text in ["first", "second"] {
@@ -833,6 +835,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         git(root, &["init"]);
+        git(root, &["config", "core.autocrlf", "false"]);
         git(root, &["config", "core.filemode", "true"]);
         let path = root.join("hello");
         fs::write(&path, "hello\n").unwrap();

@@ -78,23 +78,40 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - name: Build application and test editor input, rendering and CLI arguments
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
-          fi
           flags=()
           if [[ "$RUNNER_OS" == macOS ]] && ! xcrun -sdk macosx metal --version; then
             flags+=(--features gpui_platform/runtime_shaders)
           fi
           cargo build --locked -p a-less-awful-editor "${flags[@]}"
           cargo test --locked -p a-less-awful-editor -p ale-editor-view "${flags[@]}"
+      - name: Test saves, extensions, formatting, Git, JSON language server and Python debugger
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
+          fi
+          python -m venv "$RUNNER_TEMP/debug-env"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export ALE_DEBUGPY="$RUNNER_TEMP/debug-env/Scripts/debugpy-adapter.exe"
+            python_bin="$RUNNER_TEMP/debug-env/Scripts/python.exe"
+          else
+            export ALE_DEBUGPY="$RUNNER_TEMP/debug-env/bin/debugpy-adapter"
+            python_bin="$RUNNER_TEMP/debug-env/bin/python"
+          fi
+          "$python_bin" -m pip install debugpy==1.8.22
           npm install --prefix "$RUNNER_TEMP/editor-tools" --ignore-scripts --no-fund --no-audit vscode-langservers-extracted@4.10.0
           export ALE_RUSTFMT="$(rustup which rustfmt)"
           export ALE_NODE="$(node -p 'process.execPath')"
           export ALE_JSON_SERVER="$(node -p 'require("node:path").join(process.env.RUNNER_TEMP,"editor-tools/node_modules/vscode-langservers-extracted/bin/vscode-json-language-server")')"
-          cargo test --locked -p ale-ui --lib -- --include-ignored ide::extensions:: ide::peer:: commands::formatting:: json_server_follows_unsaved_edits persistence::tests:: persistence::windows::tests::
+          cargo test --locked -p ale-ui --lib -- --include-ignored \
+            ide::extensions:: ide::peer:: commands::formatting:: persistence:: \
+            json_server_follows_unsaved_edits ide::debug::tests::python_ ide::git::
       - name: Check command-line entry point
         shell: bash
         run: |

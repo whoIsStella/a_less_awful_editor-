@@ -353,6 +353,8 @@ fn save_with_hooks(
     #[cfg(not(windows))]
     let version = DiskVersion::new(bytes, &temporary.as_file().metadata()?, temporary.as_file())?;
     before_commit();
+    #[cfg(windows)]
+    windows::verify_stage(&mut temporary, &bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -373,6 +375,21 @@ fn save_with_hooks(
             return Err(SaveError::Failed(
                 "The temporary file changed. Save cancelled.".into(),
             ));
+        }
+        // Check the bytes through the original descriptor as well. A
+        // same-length write can leave the timestamp unchanged.
+        use std::io::Seek;
+        let staged = temporary.as_file_mut();
+        staged.rewind()?;
+        let mut scratch = [0u8; 16 * 1024];
+        for expected in version.bytes.chunks(scratch.len()) {
+            let chunk = &mut scratch[..expected.len()];
+            staged.read_exact(chunk)?;
+            if chunk != expected {
+                return Err(SaveError::Failed(
+                    "The temporary file contents changed. Save cancelled.".into(),
+                ));
+            }
         }
     }
     let latest = read_version(&path).map_err(SaveError::Failed)?;
@@ -625,6 +642,26 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o400
         );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn altered_staging_bytes_are_not_installed_even_when_size_matches() {
+        let dir = fixture();
+        let path = dir.path().join("file");
+        fs::write(&path, "initial").unwrap();
+        let loaded = load(&path).unwrap();
+        let result = save_with_hooks(
+            &path,
+            &snapshot("mine"),
+            Some(&loaded.version),
+            || {},
+            |_, file| file.write_all(b"oops"),
+            |_| panic!("wrong bytes must never be committed"),
+        );
+        assert!(matches!(result, Err(SaveError::Failed(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"initial");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 

@@ -237,6 +237,31 @@ pub(super) fn validate_overwrite(file: &File, temporary: &File) -> io::Result<()
     plain_data(temporary)
 }
 
+/// Opening the name is essential. ReOpenFile on the existing handle would
+/// still refer to the staged object after somebody substituted its path.
+pub(super) fn verify_stage(
+    temporary: &mut tempfile::NamedTempFile,
+    bytes: &[u8],
+) -> Result<(), SaveError> {
+    temporary.disable_cleanup(true);
+    let original = identity(temporary.as_file())?;
+    let (observed, _, _) = super::read_version(temporary.path())
+        .map_err(SaveError::Failed)?
+        .ok_or_else(|| SaveError::Failed("Temporary file disappeared. Save cancelled.".into()))?;
+    if original != observed.identity || original.links != 1 || original.key.1 == 0 {
+        return Err(SaveError::Failed(
+            "Temporary file replaced. Save cancelled.".into(),
+        ));
+    }
+    temporary.disable_cleanup(false);
+    if observed.bytes != bytes {
+        return Err(SaveError::Failed(
+            "Temporary file changed. Save cancelled.".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
@@ -255,7 +280,7 @@ pub(super) fn persist(
         .tempdir_in(parent)?;
     let backup = recovery.path().join("original");
     let staged = identity(temporary.as_file())?;
-    let tmp = temporary.into_temp_path(); // ReplaceFileW needs exclusive access.
+    let mut tmp = temporary.into_temp_path(); // ReplaceFileW needs exclusive access.
     let dest = wide(path);
     let replacement = wide(&tmp);
     let previous = wide(&backup);
@@ -281,6 +306,8 @@ pub(super) fn persist(
         return Err(recover(&folder, &backup, path, io::Error::last_os_error()));
     }
 
+    // The staging name is free now. Never remove a later file at that name.
+    tmp.disable_cleanup(true);
     let retained = |reason: &str| {
         SaveError::Failed(format!(
             "Replacement needs review ({reason}). Original retained at {}.",
@@ -380,6 +407,30 @@ mod tests {
         for name in ["con.txt", "NUL", "lpt2", "name.", "trailing "] {
             assert!(validate_path(&dir.path().join(name)).is_err());
         }
+    }
+
+    #[test]
+    fn a_substituted_staging_name_is_neither_installed_nor_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("document");
+        fs::write(&path, "original").unwrap();
+        let old = load(&path).unwrap();
+        let snapshot = EditorBuffer::with_text("mine").text_snapshot();
+        let mut reused = None;
+        let result = super::super::save_impl(&path, &snapshot, Some(&old.version), || {
+            let stage = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|p| p != &path)
+                .unwrap();
+            fs::rename(&stage, dir.path().join("moved")).unwrap();
+            // Same bytes as the staging file. Different handle identity.
+            fs::write(&stage, "mine").unwrap();
+            reused = Some(stage);
+        });
+        assert!(matches!(result, Err(SaveError::Failed(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read(reused.unwrap()).unwrap(), b"mine");
     }
 
     #[test]
