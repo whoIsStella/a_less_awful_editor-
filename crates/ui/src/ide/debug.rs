@@ -1132,7 +1132,7 @@ mod tests {
         let (shell, cx) = cx.add_window_view(AppShell::new);
         cx.update(|_, cx| shell.update(cx, |s, _| s.path = Some("/tmp/test.c".into())));
         cx.simulate_input("answer");
-        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_keystrokes("secondary-a");
         cx.dispatch_action(WatchSelection);
         cx.dispatch_action(ToggleBreakpoint);
         cx.update(|_, cx| {

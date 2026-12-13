@@ -975,10 +975,10 @@ mod interaction_tests {
             view.focus.focus(w);
             view
         });
-        cx.simulate_keystrokes("ctrl-d ctrl-d");
+        cx.simulate_keystrokes("secondary-d secondary-d");
         cx.simulate_input("犬");
         cx.update(|_, cx| assert_eq!(editor.read(cx).text(), "犬 犬"));
-        cx.simulate_keystrokes("ctrl-z escape");
+        cx.simulate_keystrokes("secondary-z escape");
         cx.update(|_, cx| {
             assert_eq!(editor.read(cx).text(), "cat cat");
             assert_eq!(editor.read(cx).cursor_count(), 1);
@@ -991,7 +991,7 @@ mod interaction_tests {
             view.focus.focus(window);
             view
         });
-        cx.simulate_keystrokes("ctrl-end");
+        cx.simulate_keystrokes("secondary-end");
         cx.update(|_, cx| {
             let view = editor.read(cx);
             assert_eq!(view.cursor().line, 500);
@@ -1056,7 +1056,7 @@ mod interaction_tests {
                 assert!(editor.marked.is_none());
             })
         });
-        cx.simulate_keystrokes("ctrl-z");
+        cx.simulate_keystrokes("secondary-z");
         cx.update(|window, cx| {
             editor.update(cx, |editor, cx| {
                 assert!(editor.buffer.is_empty());

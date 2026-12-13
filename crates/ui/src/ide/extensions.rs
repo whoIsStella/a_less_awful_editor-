@@ -245,7 +245,7 @@ mod tests {
             assert_eq!(e.text(), "  def ():\n      pass");
             assert_eq!(e.selection().head, 6);
         });
-        cx.simulate_keystrokes("ctrl-z");
+        cx.simulate_keystrokes("secondary-z");
         cx.update(|_, cx| {
             shell.update(cx, |s, cx| {
                 assert_eq!(s.editor.read(cx).text(), "  ");

@@ -1276,7 +1276,7 @@ mod tests {
         cx.dispatch_action(CompleteWord);
         cx.simulate_keystrokes("tab");
         cx.update(|_, cx| assert_eq!(shell.read(cx).editor.read(cx).text(), "gesture gesture"));
-        cx.simulate_keystrokes("ctrl-z");
+        cx.simulate_keystrokes("secondary-z");
         cx.dispatch_action(CompleteWord);
         cx.simulate_keystrokes("escape");
         cx.update(|_, cx| assert_eq!(shell.read(cx).editor.read(cx).text(), "gesture gest"));

@@ -297,13 +297,13 @@ mod tests {
             })
         });
         cx.simulate_input("cat cat");
-        cx.simulate_keystrokes("ctrl-home ctrl-d ctrl-d");
+        cx.simulate_keystrokes("secondary-home secondary-d secondary-d");
         cx.dispatch_action(CommandPalette);
         cx.simulate_input("snippet save");
         cx.simulate_keystrokes("enter");
         cx.simulate_input("犬");
         cx.update(|_, cx| assert_eq!(shell.read(cx).editor.read(cx).text(), "save(犬) save(犬)"));
-        cx.simulate_keystrokes("ctrl-z ctrl-z");
+        cx.simulate_keystrokes("secondary-z secondary-z");
         cx.update(|_, cx| {
             let view = shell.read(cx).editor.read(cx);
             assert_eq!(view.text(), "cat cat");
@@ -324,7 +324,7 @@ mod tests {
             assert!(!s.commands.palette.visible);
             assert_eq!(s.editor.read(cx).text(), "one\ntwo\ntwo!");
         });
-        cx.simulate_keystrokes("ctrl-z ctrl-z alt-up");
+        cx.simulate_keystrokes("secondary-z secondary-z alt-up");
         cx.update(|_, cx| assert_eq!(shell.read(cx).editor.read(cx).text(), "two\none"));
     }
 
@@ -346,13 +346,13 @@ mod tests {
     fn block_keys_indent_and_undo_as_one_edit(cx: &mut TestAppContext) {
         let (shell, cx) = cx.add_window_view(AppShell::new);
         cx.simulate_input("a\nb");
-        cx.simulate_keystrokes("ctrl-a tab");
+        cx.simulate_keystrokes("secondary-a tab");
         cx.update(|_, cx| assert_eq!(shell.read(cx).editor.read(cx).text(), "\ta\n\tb"));
-        cx.simulate_keystrokes("shift-tab ctrl-end enter");
+        cx.simulate_keystrokes("shift-tab secondary-end enter");
         cx.simulate_input("  c");
         cx.simulate_keystrokes("enter");
         cx.update(|_, cx| assert_eq!(shell.read(cx).editor.read(cx).text(), "a\nb\n  c\n  "));
-        cx.simulate_keystrokes("ctrl-z ctrl-shift-k");
+        cx.simulate_keystrokes("secondary-z secondary-shift-k");
         cx.update(|_, cx| assert_eq!(shell.read(cx).editor.read(cx).text(), "a\nb"));
     }
 }
