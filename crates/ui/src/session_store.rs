@@ -406,6 +406,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn full_workspace_round_trips_under_a_scaled_disk_limit() {
         let dir = tempfile::tempdir().unwrap();

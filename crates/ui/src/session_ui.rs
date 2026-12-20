@@ -88,16 +88,20 @@ impl AppShell {
         }
         // Browsing a different folder must never detach the open tabs from
         // their writer or move their drafts into another workspace.
-        let switched = self.session.sender.is_some() || self.session.loading;
+        let switched = self.session.root.is_some() && self.session.root != canonical;
         if switched && !self.can_restore_workspace(cx) {
             self.schedule_session_checkpoint(cx);
-            self.status = "Tabs still use the original folder for recovery. Open the other folder in a new window for its session.".into();
+            self.status = if self.session.sender.is_some() {
+                "Drafts still belong to the original folder. Open the other folder in a new window for its session."
+            } else {
+                "No recovery writer is active. Save these tabs before opening a new session."
+            }.into();
             cx.notify();
             return;
         }
         self.checkpoint_session(cx);
         self.session.sender = None;
-        self.session.root = Some(root.clone());
+        self.session.root = Some(canonical.unwrap_or_else(|| root.clone()));
         self.session.generation += 1;
         self.session.loading = true;
         self.session.baseline.clear();
@@ -664,6 +668,28 @@ mod tests {
         assert_eq!(reopened.tabs[0].head, 6);
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
         assert!(locked.load().unwrap().is_none());
+    }
+
+    #[gpui::test]
+    fn unavailable_original_session_does_not_leak_drafts_to_another_folder(
+        cx: &mut TestAppContext,
+    ) {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let original = first.path().canonicalize().unwrap();
+        let (shell, cx) = cx.add_window_view(AppShell::new);
+        cx.simulate_input("private draft");
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.session.enabled = true;
+                shell.session.root = Some(original.clone());
+                shell.begin_session(second.path().to_path_buf(), window, cx);
+                assert_eq!(shell.session.root.as_ref(), Some(&original));
+                assert!(shell.session.sender.is_none());
+                assert!(!shell.session.loading);
+                assert!(shell.editor.read(cx).is_dirty());
+            })
+        });
     }
 
     #[gpui::test]
