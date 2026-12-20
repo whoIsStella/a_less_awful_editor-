@@ -1,14 +1,40 @@
 //! Private, atomic recovery snapshots, scoped to a workspace.
+use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
 
 const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024;
+
+// The disk limit stays at 1 GiB. Valid text can double when JSON escapes
+// tabs, CR/LF, backslashes and quotes. Bound expansion, including metadata.
+const MAX_JSON_BYTES: u64 = 2 * MAX_SNAPSHOT_BYTES + 1024 * 1024;
+const COMPRESS_AT: u64 = 128 * 1024 * 1024;
+
+struct Bounded<W> {
+    inner: W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for Bounded<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(std::io::Error::other("Session snapshot is too large"));
+        }
+        let written = self.inner.write(bytes)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Session {
@@ -132,7 +158,7 @@ impl SessionStore {
         Self::open_in(workspace, &base)
     }
 
-    fn open_in(workspace: &Path, base: &Path) -> Result<Self, String> {
+    pub(super) fn open_in(workspace: &Path, base: &Path) -> Result<Self, String> {
         let workspace = workspace
             .canonicalize()
             .map_err(|e| format!("Cannot open workspace: {e}"))?;
@@ -209,15 +235,30 @@ impl SessionStore {
         if !file.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err("Session storage is not a regular file.".into());
         }
-        let mut bytes = Vec::new();
-        file.take(MAX_SNAPSHOT_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
+        if file.metadata().map_err(|e| e.to_string())?.len() > MAX_SNAPSHOT_BYTES {
             return Err("Session snapshot is too large.".into());
         }
-        let envelope: Envelope = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("Cannot read session snapshot: {e}"))?;
+        let mut input = BufReader::new(file.take(MAX_SNAPSHOT_BYTES + 1));
+        let compressed = input
+            .fill_buf()
+            .map_err(|e| e.to_string())?
+            .starts_with(&[0x1f, 0x8b]);
+        let envelope: Envelope = if compressed {
+            // Read through EOF so a truncated stream or a bad CRC fails closed.
+            let decoder = MultiGzDecoder::new(&mut input);
+            let mut reader = BufReader::new(decoder.take(MAX_JSON_BYTES + 1));
+            let result = serde_json::from_reader(&mut reader);
+            if reader.get_ref().limit() == 0 {
+                return Err("Session snapshot is too large.".into());
+            }
+            result
+        } else {
+            serde_json::from_reader(&mut input)
+        }
+        .map_err(|e| format!("Cannot read session snapshot: {e}"))?;
+        if input.get_ref().limit() == 0 {
+            return Err("Session snapshot is too large.".into());
+        }
         if envelope.version != 1 {
             return Err(format!(
                 "Unsupported session snapshot version {}.",
@@ -237,6 +278,10 @@ impl SessionStore {
     }
 
     pub fn save(&self, session: &Session) -> Result<(), String> {
+        self.save_bounded(session, MAX_SNAPSHOT_BYTES, COMPRESS_AT)
+    }
+
+    fn save_bounded(&self, session: &Session, limit: u64, compress_at: u64) -> Result<(), String> {
         let _guard = self.writing.lock().map_err(|_| "Session lock failed.")?;
         if session.workspace != self.workspace {
             return Err("Session workspace does not match.".into());
@@ -257,38 +302,39 @@ impl SessionStore {
         };
         let mut temporary = tempfile::NamedTempFile::new_in(&self.directory)
             .map_err(|e| format!("Cannot create session snapshot: {e}"))?;
-        struct Bounded<'a> {
-            file: &'a mut File,
-            written: u64,
+        let text_bytes: u64 = session
+            .tabs
+            .iter()
+            .map(|tab| tab.draft.len() as u64 + tab.base.as_ref().map_or(0, |s| s.len() as u64))
+            .sum();
+        let mut target = BufWriter::new(Bounded {
+            inner: temporary.as_file_mut(),
+            remaining: limit,
+        });
+        if text_bytes >= compress_at {
+            let mut encoder = GzEncoder::new(&mut target, Compression::fast());
+            let mut json = BufWriter::new(Bounded {
+                inner: &mut encoder,
+                remaining: MAX_JSON_BYTES,
+            });
+            serde_json::to_writer(&mut json, &envelope)
+                .map_err(|e| format!("Cannot write session snapshot: {e}"))?;
+            json.flush().map_err(|e| e.to_string())?;
+            drop(json);
+            encoder.finish().map_err(|e| e.to_string())?;
+        } else {
+            serde_json::to_writer(&mut target, &envelope)
+                .map_err(|e| format!("Cannot write session snapshot: {e}"))?;
         }
-        impl Write for Bounded<'_> {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                if bytes.len() as u64 > MAX_SNAPSHOT_BYTES.saturating_sub(self.written) {
-                    return Err(std::io::Error::other("Session snapshot is too large"));
-                }
-                let count = self.file.write(bytes)?;
-                self.written += count as u64;
-                Ok(count)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                self.file.flush()
-            }
-        }
-        serde_json::to_writer(
-            Bounded {
-                file: temporary.as_file_mut(),
-                written: 0,
-            },
-            &envelope,
-        )
-        .map_err(|e| format!("Cannot write session snapshot: {e}"))?;
+        target.flush().map_err(|e| e.to_string())?;
+        drop(target);
         temporary.flush().map_err(|e| e.to_string())?;
         if temporary
             .as_file()
             .metadata()
             .map_err(|e| e.to_string())?
             .len()
-            > MAX_SNAPSHOT_BYTES
+            > limit
         {
             return Err("Session snapshot is too large.".into());
         }
@@ -358,6 +404,42 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_workspace_round_trips_under_a_scaled_disk_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open_in(dir.path(), &dir.path().join("state")).unwrap();
+        let mut full = session(dir.path());
+        // Exercise all 32 slots with the same draft/base ratio as 32 x 16 MiB.
+        // Escapes also make the JSON substantially larger than its input.
+        let size = 16 * 1024;
+        let limit = (32 * 2 * size) as u64;
+        full.tabs = (0..32)
+            .map(|i| SessionTab {
+                path: Some(dir.path().join(format!("tab-{i}"))),
+                draft: "\t\n".repeat(size / 2),
+                base: Some("x".repeat(size)),
+                anchor: i,
+                head: i + 1,
+                dirty: true,
+            })
+            .collect();
+        assert!(serde_json::to_vec(&full).unwrap().len() as u64 > limit);
+        store.save_bounded(&full, limit, limit / 8).unwrap();
+        assert_eq!(store.load().unwrap(), Some(full.clone()));
+        let path = store.directory.join("session.json");
+        let saved = fs::read(&path).unwrap();
+        assert!(saved.starts_with(&[0x1f, 0x8b]));
+        assert!(saved.len() as u64 <= limit);
+
+        full.tabs[0].draft.push('!');
+        assert!(store.save_bounded(&full, 32, 1).is_err());
+        assert!(store.save_bounded(&full, 32, u64::MAX).is_err());
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        fs::write(&path, &saved[..saved.len() - 1]).unwrap();
+        assert!(store.load().is_err());
     }
 
     #[test]

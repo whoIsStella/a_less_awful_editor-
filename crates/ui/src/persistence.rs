@@ -309,6 +309,70 @@ fn validate_overwrite(metadata: &Metadata, file: &File, temporary: &File) -> Res
     }
 }
 
+// Keep the displaced file until we know what actually occupied the destination
+// at the instant of replacement. A plain rename loses that evidence.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn replace_checked(
+    mut staged: tempfile::NamedTempFile,
+    path: &Path,
+    expected: &DiskVersion,
+    replacement: &DiskVersion,
+) -> Result<(), SaveError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = |p: &Path| {
+        CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| SaveError::Failed("Invalid path.".into()))
+    };
+    let from = name(staged.path())?;
+    let to = name(path)?;
+    // SAFETY: Both NUL-terminated paths live for the entire exchange.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(SaveError::Failed(format!(
+            "Cannot exchange files safely ({error}). Use Save As to a new file."
+        )));
+    }
+
+    // The staging name now belongs to the displaced file. Never delete it on
+    // an error or blindly roll it back over a further external change.
+    staged.disable_cleanup(true);
+    let retained = |reason: &str| {
+        SaveError::Failed(format!(
+            "File exchanged but {reason}. Check the previous file at {}. Buffer remains dirty.",
+            staged.path().display()
+        ))
+    };
+    let displaced = read_version(staged.path())
+        .map_err(|e| retained(&e))?
+        .ok_or_else(|| retained("the previous file moved"))?;
+    if &displaced.0 != expected {
+        return Err(retained("another writer changed the original"));
+    }
+    validate_overwrite(&displaced.1, &displaced.2, staged.as_file())
+        .map_err(|_| retained("file permissions or metadata changed"))?;
+    let installed = read_version(path).map_err(|e| retained(&e))?;
+    if installed.as_ref().map(|(v, _, _)| v) != Some(replacement) {
+        return Err(retained("the destination changed"));
+    }
+    fs::remove_file(staged.path()).map_err(|e| retained(&e.to_string()))?;
+    Ok(())
+}
+
 fn save_with_hooks(
     path: &Path,
     snapshot: &TextSnapshot,
@@ -406,35 +470,35 @@ fn save_with_hooks(
     if let Some(_expected) = expected {
         #[cfg(windows)]
         windows::persist(temporary, &path, _expected, &bytes)?;
-        #[cfg(not(windows))]
-        temporary
-            .persist(&path)
-            .map_err(|e| SaveError::Failed(e.error.to_string()))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        replace_checked(temporary, &path, _expected, &version)?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        return Err(SaveError::Failed(
+            "Overwriting existing files is unsupported.".into(),
+        ));
     } else {
         temporary
             .persist_noclobber(&path)
             .map_err(|e| SaveError::Failed(e.error.to_string()))?;
     }
-    #[cfg(windows)]
-    let version = {
-        // Win32 may finalize timestamps only after all write handles close.
-        let observed = read_version(&path).map_err(|reason| {
-            SaveError::Failed(format!(
-                "File installed but verification failed ({reason}). Buffer remains dirty."
-            ))
-        })?;
-        match observed {
-            Some((version, _, _)) if version.bytes == bytes => version,
-            _ => {
-                return Err(SaveError::Failed(
-                    "File installed but changed during verification. Buffer remains dirty.".into(),
-                ));
-            }
-        }
-    };
     sync_directory(parent).map_err(|e| SaveError::Failed(format!(
         "File replaced, but directory sync failed ({e}). Durability is uncertain; buffer remains dirty.")))?;
-    Ok(version)
+    // Even a successful sync cannot confirm that the path still contains
+    // this revision. Win32 timestamps are final only after handles close.
+    let observed = read_version(&path).map_err(|reason| {
+        SaveError::Failed(format!(
+            "File installed but verification failed ({reason}). Buffer remains dirty."
+        ))
+    })?;
+    match observed {
+        #[cfg(windows)]
+        Some((installed, _, _)) if installed.bytes == bytes => Ok(installed),
+        #[cfg(not(windows))]
+        Some((installed, _, _)) if installed == version => Ok(installed),
+        _ => Err(SaveError::Failed(
+            "File installed but changed during verification. Buffer remains dirty.".into(),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -577,6 +641,51 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), expected);
         assert!(loaded.buffer.is_dirty());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn exchange_preserves_the_writer_that_won_the_last_race() {
+        use std::io::Write;
+        let dir = fixture();
+        let path = dir.path().join("file");
+        fs::write(&path, "original").unwrap();
+        let expected = load(&path).unwrap().version;
+        let mut staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        staged.write_all(b"new text").unwrap();
+        staged.as_file().sync_all().unwrap();
+        let backup = staged.path().to_owned();
+        let replacement = load(&backup).unwrap().version;
+        // The final validation has already completed. A writer arrives
+        // immediately before the exchange, using the same byte count.
+        fs::write(&path, "external").unwrap();
+        let Err(SaveError::Failed(message)) =
+            replace_checked(staged, &path, &expected, &replacement)
+        else {
+            panic!("a displaced edit must not be acknowledged as a successful save")
+        };
+        assert!(message.contains(&backup.display().to_string()));
+        assert_eq!(fs::read(&backup).unwrap(), b"external");
+        assert_eq!(fs::read(&path).unwrap(), b"new text");
+    }
+
+    #[test]
+    fn late_writer_during_directory_sync_prevents_save_acknowledgement() {
+        let dir = fixture();
+        let path = dir.path().join("file");
+        fs::write(&path, "original").unwrap();
+        let mut loaded = load(&path).unwrap();
+        loaded.buffer.insert("edit");
+        let result = save_with_directory_sync(
+            &path,
+            &loaded.buffer.text_snapshot(),
+            Some(&loaded.version),
+            || {},
+            |_| fs::write(&path, "external"),
+        );
+        assert!(matches!(result, Err(SaveError::Failed(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        assert!(loaded.buffer.is_dirty());
     }
 
     #[test]

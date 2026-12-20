@@ -27,8 +27,16 @@ editor window. The last completed checkpoint restores the tab order, active
 text tab, selections and panel visibility. Edits made after that checkpoint
 can be lost. The terminal panel can regain focus without starting a shell.
 Terminal processes, binary patches, and undo history are outside the text checkpoint.
-Opening a different folder while working keeps the current tabs visible. Open
-the other folder in a fresh window to use its independent session.
+When you browse a different folder with tabs open, this window keeps saving
+drafts to the original session. Reopen the original folder to recover them.
+Use a fresh window to start an independent session for another folder.
+
+Clean files keep one fallback copy in case they disappear. Dirty files also
+keep the version they were edited against. The editor compresses large sessions
+in the background. Older versions cannot read compressed sessions. Checkpoints
+have a 1 GiB disk limit. A failed write before replacement leaves the previous
+checkpoint in place. If you cancel a quit after a write error, the editor
+checkpoints the retained drafts again and asks for fresh discard decisions.
 
 When a draft and its file have both changed, select **Review** beside the
 filename. Compare **Original** (the file before editing), **Disk** (the file
@@ -199,9 +207,16 @@ read-only or multiply linked files.
 
 ### Concurrency and durability
 
-Another writer can race the final comparison and replacement. A file or
-parent directory might change between checks. The editor assumes a trusted
-directory and does not lock out other writers. A reader may see a mixture
+For an existing Linux or macOS file, the editor exchanges the saved copy and
+the destination in one filesystem operation. It checks the displaced file
+against the version you approved before removing it. If another writer won
+that race, check the recovery path in the error message. The new content
+may already be at the destination. Keep both copies until you review them.
+Use **Save As** to a new file on filesystems without atomic exchange.
+
+The editor checks the installed bytes after directory sync before reporting
+success. It assumes a trusted directory. Files can still change after a check,
+and writers with an open handle can keep writing to a displaced file. A reader may see a mixture
 of writes if another process changes the file in place and restores its
 metadata. Atomicity and power-loss recovery depend on the filesystem and
 storage device.
