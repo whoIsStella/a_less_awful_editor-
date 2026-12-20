@@ -120,7 +120,7 @@ fn main() {
             shortcut(cx, "secondary-4", ShowBytes),
             shortcut(cx, "secondary-b", TogglePanels),
             shortcut(cx, "secondary-shift-b", BuildProject),
-            KeyBinding::new("f8", NextBuildDiagnostic),
+            KeyBinding::new("f8", NextBuildDiagnostic, None),
             shortcut(cx, "secondary-s", Save),
             shortcut(cx, "secondary-shift-s", SaveAs),
             shortcut(cx, "secondary-w", Close),
