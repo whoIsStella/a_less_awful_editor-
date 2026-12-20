@@ -1841,6 +1841,55 @@ mod tests {
     }
 
     #[gpui::test]
+    fn incomplete_source_paste_preserves_mixed_endings_and_undo(cx: &mut TestAppContext) {
+        let dir = persistence::fixture();
+        let (shell, cx) = cx.add_window_view(AppShell::new);
+        for (name, signature) in [
+            ("answer.c", "int answer(void) {"),
+            ("answer.cpp", "int answer() {"),
+            ("answer.rs", "fn answer() -> i32 {"),
+        ] {
+            let path = dir.path().join(name);
+            let original = format!("// before\r\n{signature}\n// after\r\n");
+            std::fs::write(&path, &original).unwrap();
+            cx.update(|window, cx| {
+                shell.update(cx, |s, cx| {
+                    s.open_document(persistence::load(&path).unwrap(), Some(2), window, cx)
+                })
+            });
+            cx.run_until_parked();
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                "    // value\r\n    return 7;\n".into(),
+            ));
+            cx.simulate_keystrokes("secondary-v");
+            let pasted =
+                format!("// before\r\n{signature}\n    // value\r\n    return 7;\n// after\r\n");
+            assert_eq!(contents(&shell, cx).0, pasted.as_bytes(), "{name}");
+
+            // Formatting must leave a mixed-ending document and its undo history intact.
+            cx.dispatch_action(FormatDocument);
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let s = shell.read(cx);
+                let language = s.editor.read(cx).syntax_language().unwrap();
+                let program = ale_host_tools::formatting::program(language);
+                if program.is_absolute() && program.is_file() {
+                    assert!(s.status.contains("mixed"), "{name}: {}", s.status);
+                } else {
+                    assert!(s.status.contains("ALE_"), "{name}: {}", s.status);
+                }
+            });
+            assert_eq!(contents(&shell, cx), (pasted.into_bytes(), true), "{name}");
+            cx.simulate_keystrokes("secondary-z");
+            assert_eq!(
+                contents(&shell, cx),
+                (original.into_bytes(), false),
+                "{name}"
+            );
+        }
+    }
+
+    #[gpui::test]
     fn selection_multiline_clipboard_conflict_cancel_and_overwrite(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file.txt");

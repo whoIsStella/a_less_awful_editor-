@@ -262,6 +262,14 @@ impl Debugger {
         if !path.is_absolute() || !path.is_file() {
             return Err("Select an existing executable or Python file.".into());
         }
+        // The reviewed adapter can disappear while the launch prompt is open.
+        // Never silently resolve a different executable after approval.
+        if !adapter_path.is_absolute() || !adapter_path.is_file() {
+            return Err(format!(
+                "Debug adapter unavailable at {}. Check its installation and launch again.",
+                adapter_path.display()
+            ));
+        }
         let session = Session::start(path, options, adapter_path)?;
         let adapter = session.adapter;
         self.session = Some(session);
@@ -764,16 +772,26 @@ impl AppShell {
             if matches!(answer.await, Ok(1)) {
                 let _ = this.update_in(cx, |s, w, cx| {
                     if !s.ide.debugger.active() && s.explorer_tree.root == folder {
-                        match s.ide.debugger.launch_with(path, options,adapter) {
-                            Ok(()) => s.start_polling(w, cx),
-                            Err(error) => s.ide.debugger.status = error,
-                        }
-                        cx.notify();
+                        s.launch_approved_debugger(path, options, adapter, w, cx);
                     }
                 });
             }
         })
         .detach();
+    }
+    fn launch_approved_debugger(
+        &mut self,
+        path: PathBuf,
+        options: LaunchOptions,
+        adapter: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.ide.debugger.launch_with(path, options, adapter) {
+            Ok(()) => self.start_polling(window, cx),
+            Err(error) => self.ide.debugger.status = error,
+        }
+        cx.notify();
     }
     pub(crate) fn debug_view(&self, cx: &mut Context<Self>) -> Div {
         use DebugAction::*;
@@ -1021,6 +1039,38 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+    #[gpui::test]
+    fn missing_approved_adapter_reports_path_and_preserves_state(cx: &mut gpui::TestAppContext) {
+        let dir = crate::persistence::fixture();
+        let target = dir.path().join("sample.py");
+        let adapter = dir.path().join("missing-debugpy-adapter");
+        fs::write(&target, "print(1)\n").unwrap();
+        let (shell, cx) = cx.add_window_view(AppShell::new);
+        cx.simulate_input("unsaved");
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.ide.debugger.toggle(target.clone(), 1).unwrap();
+                s.launch_approved_debugger(
+                    target.clone(),
+                    LaunchOptions::default(),
+                    adapter.clone(),
+                    window,
+                    cx,
+                );
+                let d = &s.ide.debugger;
+                assert!(!d.active() && !s.ide.polling);
+                assert!(d.status.contains("unavailable"), "{}", d.status);
+                assert!(
+                    d.status.contains(&adapter.display().to_string()),
+                    "{}",
+                    d.status
+                );
+                assert!(d.points[&target].contains_key(&1));
+                assert_eq!(s.editor.read(cx).text(), "unsaved");
+                assert!(s.editor.read(cx).is_dirty());
+            });
+        });
+    }
     #[test]
     #[ignore = "requires a local lldb-dap and permission to debug a child"]
     fn debug_two_files() {
@@ -1054,6 +1104,13 @@ mod tests {
         }
         assert!(d.toggle(dir.path().join("one-too-many.c"), 1).is_err());
         d.watches.push("n".into());
+        let missing = dir.path().join("missing-lldb-dap");
+        let error = d
+            .launch_with(program.clone(), LaunchOptions::default(), missing)
+            .unwrap_err();
+        assert!(error.contains("missing-lldb-dap"), "{error}");
+        assert!(!d.active());
+        // Retry on the same debugger with the real adapter and existing breakpoints.
         d.launch(program, LaunchOptions::default()).unwrap();
         until(&mut d, |d| {
             d.session
