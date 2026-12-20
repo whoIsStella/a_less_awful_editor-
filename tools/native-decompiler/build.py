@@ -16,6 +16,22 @@ import sys
 REVISION = "c4273522017788fb67c30058ffd5bbdf291fcc40"
 
 
+def current_backend(backend, stamp, fingerprint):
+    """A partial build or damaged cache should trigger a new link."""
+    if not (backend.is_file() and os.access(backend, os.X_OK)):
+        return False
+    try:
+        previous = json.loads(stamp.read_text())
+    except (FileNotFoundError, ValueError):
+        return False
+    return (
+        isinstance(previous, dict)
+        and previous.get("revision") == REVISION
+        and previous.get("fingerprint") == fingerprint
+        and previous.get("backend_sha256") == hashlib.sha256(backend.read_bytes()).hexdigest()
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, required=True, help="External pinned-source/build cache")
@@ -50,8 +66,7 @@ def main():
             digest.update(hashlib.sha256(path.read_bytes()).digest())
         fingerprint = digest.hexdigest()
         stamp = directory / "ale-native-worker-build.json"
-        previous = json.loads(stamp.read_text()) if stamp.exists() else {}
-        if not backend.is_file() or previous.get("fingerprint") != fingerprint:
+        if not current_backend(backend, stamp, fingerprint):
             temporary = directory / "ale-native-decompiler-backend.new"
             with (directory / "worker-build.log").open("w") as log:
                 subprocess.run([compiler, "-std=c++11", "-O1", "-I" + str(cpp), str(source / "worker.cc"),

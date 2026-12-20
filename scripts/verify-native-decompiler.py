@@ -216,11 +216,22 @@ def run_experiment(args):
     native_env = dict(os.environ)
     native_env.pop("JAVA_HOME", None)
     native_env["PATH"] = "/nonexistent"
+    # The pinned console scans SLEIGHHOME before adding any -s paths.
+    # With only -s in our partial checkout it scans an empty root, then
+    # FileManage::directoryList indexes path[path.size() - 1]. Use the
+    # verified language directory as the sole root, even if the caller
+    # already set SLEIGHHOME for a different installation.
+    native_env["SLEIGHHOME"] = str(languages)
     if not (languages / "x86-64.sla").exists():
         checked_command(root, "native-sleigh", [cpp / "sleigh_opt", "x86-64.slaspec", "x86-64.sla"], cwd=languages, timeout=60, env=native_env)
 
     (root / "add_one.c").write_text("unsigned int add_one(unsigned int value) { return value + 1u; }\n")
-    checked_command(root, "fixture-compile", [binaries["cc"], "-O1", "-fno-asynchronous-unwind-tables", "-fno-stack-protector", "-c", root / "add_one.c", "-o", root / "add_one.o"])
+    # Ubuntu toolchains may prepend an endbr64. Keep this byte-for-byte
+    # oracle stable without changing the worker or editor build flags.
+    checked_command(root, "fixture-compile", [
+        binaries["cc"], "-O1", "-fcf-protection=none", "-fno-asynchronous-unwind-tables",
+        "-fno-stack-protector", "-c", root / "add_one.c", "-o", root / "add_one.o",
+    ])
     checked_command(root, "fixture-extract", [binaries["objcopy"], "-O", "binary", "--only-section=.text", root / "add_one.o", root / "add_one.bin"])
     disassembly = checked_command(root, "independent-disassembly", [binaries["objdump"], "-d", root / "add_one.o"])
     fixture = (root / "add_one.bin").read_bytes()
@@ -232,7 +243,7 @@ def run_experiment(args):
     ET.ElementTree(image).write(root / "image.xml", encoding="utf-8")
     # Use a relative image path: the native console parser does not quote spaces.
     (root / "commands.txt").write_text("load file image.xml\nload function add_one\ndecompile\nprint C\nprint C xml\nprint raw\nquit\n")
-    output = checked_command(root, "native-decompile", [cpp / "decomp_opt", "-s", languages, "-i", root / "commands.txt"], timeout=20, env=native_env)
+    output = checked_command(root, "native-decompile", [cpp / "decomp_opt", "-i", root / "commands.txt"], timeout=20, env=native_env)
     begin, end = output.find("<function>"), output.find("</function>")
     if begin < 0 or end < begin or "return param_1 + 1;" not in output:
         raise ExperimentError("Decompiler did not return expected pseudocode and XML; see native-decompile.log")
@@ -252,7 +263,7 @@ def run_experiment(args):
         "excluded_bfd_console_modules": EXCLUDED.split(), "reused_native_binaries": reused,
         "native_binary_sha256": hashlib.sha256((cpp / "decomp_opt").read_bytes()).hexdigest(),
         "fixture_sha256": hashlib.sha256(fixture).hexdigest(), "token_instruction_mapping": mapping,
-        "native_runtime_path": native_env["PATH"], "java_home": None,
+        "native_runtime_path": native_env["PATH"], "sleigh_home": native_env["SLEIGHHOME"], "java_home": None,
         "scope": "One x86-64 fixture, native pseudocode and two operation mappings; not IDE integration, exact type recovery, or broad Ghidra parity",
     }
     (root / "native-experiment-result.json").write_text(json.dumps(report, indent=2) + "\n")

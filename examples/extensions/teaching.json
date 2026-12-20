@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "id": "teaching",
+  "name": "Python teaching tools",
+  "languages": [
+    {"id": "lesson", "extensions": ["lesson"], "grammar": "python", "server": null}
+  ],
+  "snippets": [
+    {"title": "Print selected value", "scope": "python", "body": "print(${selection}$0)"},
+    {"title": "Define a lesson", "scope": "lesson", "body": "def $0():\n    pass"}
+  ]
+}

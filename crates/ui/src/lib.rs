@@ -2,14 +2,23 @@ mod commands;
 mod decompiler;
 mod documents;
 mod explorer;
+mod host_tool;
+mod ide;
+mod multi_open;
 mod persistence;
 pub mod prompts;
+mod quick_open;
 mod recompiler;
 mod save_trace;
+mod session_store;
+mod session_ui;
 mod systems;
 mod systems_io;
 mod systems_shell;
 mod terminal;
+mod workspace_replace;
+mod workspace_search;
+mod workspace_search_ui;
 
 /// Keep application shortcuts from preempting input to a focused terminal.
 pub fn init_terminal_keymap(cx: &mut gpui::App) {
@@ -53,6 +62,26 @@ actions!(
         TogglePanels,
         NewDocument,
         Find,
+        QuickOpen,
+        CommandPalette,
+        FormatDocument,
+        CompleteWord,
+        DebugLaunch,
+        ToggleBreakpoint,
+        DebugPause,
+        StepOver,
+        StepInto,
+        StepOut,
+        DebugStop,
+        WatchSelection,
+        RenameSymbol,
+        DocumentOutline,
+        SymbolDefinition,
+        SymbolImplementation,
+        SignatureHelp,
+        SymbolReferences,
+        SymbolHover,
+        FindWorkspace,
         FindNext,
         FindPrevious,
         GoToLine,
@@ -80,6 +109,10 @@ enum Intent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
+    Extensions,
+    Git,
+    Language,
+    Debug,
     Terminal,
     Output,
 }
@@ -87,6 +120,10 @@ enum Panel {
 impl Panel {
     fn label(self) -> &'static str {
         match self {
+            Self::Extensions => "EXTENSIONS",
+            Self::Git => "GIT",
+            Self::Language => "LANGUAGE",
+            Self::Debug => "DEBUG",
             Self::Terminal => "TERMINAL",
             Self::Output => "OUTPUT",
         }
@@ -94,6 +131,7 @@ impl Panel {
 
     fn message(self) -> &'static str {
         match self {
+            Self::Git | Self::Debug | Self::Language | Self::Extensions => "",
             Self::Terminal => "Select Terminal to start a shell.",
             Self::Output => "Open: Ctrl+O | Find: Ctrl+F | Go to line: Ctrl+G | Menus: F10",
         }
@@ -106,6 +144,11 @@ pub struct AppShell {
     document_order: Vec<gpui::EntityId>,
     quit_approvals: Vec<(gpui::EntityId, u64)>,
     commands: commands::CommandState,
+    ide: ide::Ide,
+    extensions: ide::Extensions,
+    session: session_ui::SessionState,
+    quick_open: quick_open::FilePicker,
+    workspace_search: workspace_search_ui::SearchState,
     panel: Panel,
     terminal: Option<Entity<terminal::Terminal>>,
     explorer_visible: bool,
@@ -163,10 +206,66 @@ impl AppShell {
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::watch_tool_exit(cx);
         let editor = cx.new(|cx| EditorView::new("", cx));
-        editor.read(cx).focus_handle(cx).focus(window);
-        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        editor.read(cx).focus_handle(cx).focus(window, cx);
+        cx.observe(&editor, |this, _, cx| {
+            this.schedule_session_checkpoint(cx);
+            cx.notify();
+        })
+        .detach();
+        let quick_open = quick_open::FilePicker::new(window, cx);
+        let workspace_search = workspace_search_ui::SearchState::new(cx);
+        for input in [
+            &workspace_search.query,
+            &workspace_search.include,
+            &workspace_search.exclude,
+        ] {
+            cx.subscribe(input, |this, _, _: &ale_editor_view::Submit, cx| {
+                this.run_workspace_search(cx);
+            })
+            .detach();
+        }
+        for (index, input) in [
+            &workspace_search.query,
+            &workspace_search.include,
+            &workspace_search.exclude,
+            &workspace_search.replacement,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cx.observe(input, move |this, input, cx| {
+                let revision = input.read(cx).content_revision();
+                if this.workspace_search.input_revisions[index] != revision {
+                    this.workspace_search.input_revisions[index] = revision;
+                    this.cancel_workspace_search();
+                    if index != 3 {
+                        this.workspace_search.report = None;
+                    }
+                    this.workspace_search.clear_preview();
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let commands = commands::CommandState::new(cx);
+        cx.on_blur(
+            &commands.palette.input.read(cx).focus_handle(cx),
+            window,
+            |shell, _, cx| {
+                if shell.commands.palette.visible {
+                    shell.commands.palette.visible = false;
+                    shell.commands.return_focus = None;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(&commands.palette.input, window, |this, _, _, window, cx| {
+            this.submit_palette(window, cx)
+        })
+        .detach();
         cx.subscribe_in(&commands.input, window, |this, _, _, window, cx| {
             this.run_command_input(window, cx)
         })
@@ -192,6 +291,11 @@ impl AppShell {
             documents: Vec::new(),
             quit_approvals: Vec::new(),
             commands,
+            ide: Default::default(),
+            extensions: Default::default(),
+            session: session_ui::SessionState::new(cx),
+            quick_open,
+            workspace_search,
             panel: Panel::Output,
             terminal: None,
             explorer_visible: false,
@@ -321,11 +425,16 @@ impl AppShell {
     }
 
     fn select_folder(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.ide.reset_folder();
+        self.begin_session(path.clone(), window, cx);
         if let Some(terminal) = &self.terminal {
             terminal.update(cx, |terminal, _| {
                 terminal.set_restart_directory(path.clone())
             });
         }
+        self.cancel_workspace_search();
+        self.workspace_search.report = None;
+        self.quick_open.close();
         self.explorer_tree.reset(path.clone());
         self.explorer_selected = None;
         self.explorer_visible = true;
@@ -598,7 +707,9 @@ impl AppShell {
                 match result {
                     Ok(version) => {
                         this.trace_save(cx, SaveTraceEvent::WriteAcknowledged);
-                        this.path = Some(path);
+                        if let Some(previous) = this.path.replace(path) {
+                            this.clear_recovery_conflict(&previous);
+                        }
                         this.disk = Some(version);
                         this.editor
                             .update(cx, |editor, cx| editor.mark_saved(&snapshot, cx));
@@ -744,6 +855,8 @@ impl AppShell {
     fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panels_visible = true;
         self.panel = Panel::Terminal;
+        self.session.active_pane = "terminal".into();
+        self.schedule_session_checkpoint(cx);
         if self.terminal.is_none() {
             let directory = self
                 .explorer_tree
@@ -758,7 +871,7 @@ impl AppShell {
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             self.terminal = Some(cx.new(|cx| terminal::Terminal::new(directory, window, cx)));
         } else if let Some(terminal) = &self.terminal {
-            terminal.read(cx).focus_handle(cx).focus(window);
+            terminal.read(cx).focus_handle(cx).focus(window, cx);
         }
 
         cx.notify();
@@ -767,6 +880,8 @@ impl AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.check_popup(window, cx);
+        self.watch_editor_focus(window, cx);
         let position = self.editor.read(cx).cursor();
         let text_dirty = self.editor.read(cx).is_dirty();
         let text_name = self
@@ -780,6 +895,14 @@ impl Render for AppShell {
                     .map(|target| format!("{}.c", target.site.name))
             })
             .unwrap_or_else(|| "Untitled".into());
+        let language = self.extensions.grammar(&text_name);
+        let diagnostics = self.diagnostic_ranges(cx);
+        let (points, line) = self.debug_markers();
+        self.editor.update(cx, |editor, _| {
+            editor.set_syntax(language);
+            editor.debug_markers(points, line);
+            editor.set_diagnostics(diagnostics);
+        });
         let binary = self.workbench.as_ref().map(|workbench| {
             let workbench = workbench.read(cx);
             let name = workbench
@@ -796,7 +919,12 @@ impl Render for AppShell {
             (
                 text_name.clone(),
                 text_dirty,
-                format!("Ln {}, Col {}", position.line + 1, position.column + 1),
+                format!(
+                    "Ln {}, Col {}    {} cursor(s)",
+                    position.line + 1,
+                    position.column + 1,
+                    self.editor.read(cx).cursor_count()
+                ),
             )
         };
         window.set_window_title(&format!(
@@ -806,47 +934,127 @@ impl Render for AppShell {
         ));
         // Keep room for the binary command bar, an expanded Details section,
         // and several data rows when the optional placeholder panel is open.
-        let panel_height = if self.panel == Panel::Terminal {
+        let panel_height = if self.panel != Panel::Output {
             (window.viewport_size().height * 0.4).clamp(px(180.0), px(400.0))
         } else if self.systems_active {
             (window.viewport_size().height - px(420.0)).clamp(px(28.0), px(104.0))
         } else {
             px(104.0)
         };
-        let tabs = [Panel::Terminal, Panel::Output]
-            .into_iter()
-            .map(|panel| {
-                let active = panel == self.panel;
-                let label = match panel {
-                    Panel::Terminal => "Terminal",
-                    Panel::Output => "Output",
-                };
-                div()
-                    .id(panel.label())
-                    .px_3()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(11.0))
-                    .text_color(rgb(if active { 0xd4dce7 } else { 0x8590a3 }))
-                    .border_b_1()
-                    .border_color(rgb(if active { 0x7aa2f7 } else { 0x15191f }))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.panel = panel;
-                        if panel == Panel::Terminal {
-                            this.show_terminal(window, cx);
-                        }
-                        cx.notify();
-                    }))
-            })
-            .collect::<Vec<_>>();
+        let tabs = [
+            Panel::Terminal,
+            Panel::Output,
+            Panel::Git,
+            Panel::Language,
+            Panel::Debug,
+            Panel::Extensions,
+        ]
+        .into_iter()
+        .map(|panel| {
+            let active = panel == self.panel;
+            let label = match panel {
+                Panel::Terminal => "Terminal",
+                Panel::Output => "Output",
+                Panel::Git => "Git",
+                Panel::Language => "Language",
+                Panel::Debug => "Debug",
+                Panel::Extensions => "Extensions",
+            };
+            div()
+                .id(panel.label())
+                .px_3()
+                .h_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(rgb(if active { 0xd4dce7 } else { 0x8590a3 }))
+                .border_b_1()
+                .border_color(rgb(if active { 0x7aa2f7 } else { 0x15191f }))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.panel = panel;
+                    this.schedule_session_checkpoint(cx);
+                    if panel == Panel::Git {
+                        this.git_refresh(cx);
+                    }
+                    if panel == Panel::Terminal {
+                        this.show_terminal(window, cx);
+                    }
+                    cx.notify();
+                }))
+        })
+        .collect::<Vec<_>>();
         div()
+            .capture_key_down(cx.listener(Self::completion_key))
+            .on_action(cx.listener(|s, _: &DebugLaunch, w, cx| {
+                s.debug_action(ide::DebugAction::Launch, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &ToggleBreakpoint, w, cx| {
+                s.debug_action(ide::DebugAction::Toggle, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &DebugPause, w, cx| {
+                s.debug_action(ide::DebugAction::Pause, w, cx)
+            }))
+            .on_action(
+                cx.listener(|s, _: &StepOver, w, cx| s.debug_action(ide::DebugAction::Over, w, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &StepInto, w, cx| s.debug_action(ide::DebugAction::Into, w, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &StepOut, w, cx| s.debug_action(ide::DebugAction::Out, w, cx)),
+            )
+            .on_action(
+                cx.listener(|s, _: &DebugStop, w, cx| {
+                    s.debug_action(ide::DebugAction::Stop, w, cx)
+                }),
+            )
+            .on_action(cx.listener(|s, _: &WatchSelection, w, cx| {
+                s.debug_action(ide::DebugAction::Watch, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &CompleteWord, w, cx| {
+                s.language_request(ide::Feature::Complete, w, cx)
+            }))
+            .on_action(
+                cx.listener(|s, _: &RenameSymbol, w, cx| s.open_bar(commands::Bar::Rename, w, cx)),
+            )
+            .on_action(cx.listener(|s, _: &DocumentOutline, w, cx| {
+                s.language_request(ide::Feature::Outline, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SignatureHelp, w, cx| {
+                s.language_request(ide::Feature::Signature, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SymbolImplementation, w, cx| {
+                s.language_request(ide::Feature::Implementation, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SymbolDefinition, w, cx| {
+                s.language_request(ide::Feature::Definition, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SymbolReferences, w, cx| {
+                s.language_request(ide::Feature::References, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &SymbolHover, w, cx| {
+                s.language_request(ide::Feature::Hover, w, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &FormatDocument, window, cx| {
+                    this.format_document(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &CommandPalette, window, cx| this.open_palette(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &NewDocument, window, cx| {
                 if this.fresh_document(cx) {
                     this.show_editor(window, cx);
                 }
+            }))
+            .on_action(
+                cx.listener(|this, _: &QuickOpen, window, cx| this.show_file_picker(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &FindWorkspace, window, cx| {
+                this.show_workspace_search(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Find, window, cx| {
                 this.open_bar(commands::Bar::Find, window, cx)
@@ -898,6 +1106,7 @@ impl Render for AppShell {
             }))
             .on_action(cx.listener(|this, _: &TogglePanels, _, cx| {
                 this.panels_visible = !this.panels_visible;
+                this.schedule_session_checkpoint(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Close, window, cx| this.close_document(window, cx)))
@@ -970,9 +1179,19 @@ impl Render for AppShell {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .when(self.explorer_visible, |row| {
-                        row.child(self.explorer_view(cx))
+                    .when(self.quick_open.visible(), |row| {
+                        row.child(self.file_picker_view(cx))
                     })
+                    .when(
+                        self.workspace_search.visible && !self.quick_open.visible(),
+                        |row| row.child(self.workspace_search_view(cx)),
+                    )
+                    .when(
+                        self.explorer_visible
+                            && !self.workspace_search.visible
+                            && !self.quick_open.visible(),
+                        |row| row.child(self.explorer_view(cx)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1012,6 +1231,7 @@ impl Render for AppShell {
                             })),
                     ),
             )
+            .child(self.recovery_view(cx))
             .when(self.panels_visible, |root| {
                 root.child(
                     div()
@@ -1023,13 +1243,60 @@ impl Render for AppShell {
                         .border_t_1()
                         .border_color(rgb(0x2a313c))
                         .bg(rgb(0x15191f))
-                        .child(div().h(px(28.0)).flex_shrink_0().flex().children(tabs))
+                        .child(
+                            div()
+                                .id("panel-tabs")
+                                .h(px(28.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .overflow_x_scroll()
+                                .children(tabs),
+                        )
                         .child(div().when(self.panel == Panel::Terminal, |v| {
                             v.flex_1()
                                 .min_h_0()
                                 .when_some(self.terminal.as_ref(), |v, t| v.child(t.clone()))
+                                .when(self.terminal.is_none(), |v| {
+                                    v.child(
+                                        div()
+                                            .track_focus(&self.session.terminal_focus)
+                                            .key_context("Terminal")
+                                            .h_full()
+                                            .w_full()
+                                            .px_3()
+                                            .py_2()
+                                            .child(
+                                                "Terminal paused. Press Enter or click to start.",
+                                            )
+                                            .on_key_down(cx.listener(
+                                                |this, event: &gpui::KeyDownEvent, window, cx| {
+                                                    if event.keystroke.key == "enter" {
+                                                        this.show_terminal(window, cx);
+                                                    }
+                                                },
+                                            ))
+                                            .on_mouse_down(
+                                                gpui::MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.show_terminal(window, cx)
+                                                }),
+                                            ),
+                                    )
+                                })
                         }))
-                        .when(self.panel != Panel::Terminal, |view| {
+                        .when(self.panel == Panel::Extensions, |v| {
+                            v.child(div().flex_1().min_h_0().child(self.extensions_view(cx)))
+                        })
+                        .when(self.panel == Panel::Debug, |v| {
+                            v.child(div().flex_1().min_h_0().child(self.debug_view(cx)))
+                        })
+                        .when(self.panel == Panel::Language, |v| {
+                            v.child(div().flex_1().min_h_0().child(self.language_view(cx)))
+                        })
+                        .when(self.panel == Panel::Git, |v| {
+                            v.child(div().flex_1().min_h_0().child(self.git_view(cx)))
+                        })
+                        .when(self.panel == Panel::Output, |view| {
                             view.child(
                                 div()
                                     .id("panel-message")
@@ -1073,6 +1340,10 @@ impl Render for AppShell {
                     )
                     .child(div().max_w(px(220.0)).min_w_0().truncate().child(location)),
             )
+            .child(self.completion_popup(window, cx))
+            .when(self.commands.palette.visible, |root| {
+                root.child(self.palette_popup(cx))
+            })
             .when_some(self.commands.menu, |root, index| {
                 root.child(self.menu_popup(index, cx))
             })
@@ -1453,7 +1724,7 @@ mod tests {
                 .editor
                 .read(cx)
                 .focus_handle(cx)
-                .focus(window)
+                .focus(window, cx)
         });
         cx.simulate_keystrokes("ctrl-s");
         cx.run_until_parked();

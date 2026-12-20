@@ -1,10 +1,16 @@
 //! Compact in-window menus and transient navigation inputs, including on Linux.
 use super::*;
+use ale_editor_core::LineCommand;
 use ale_editor_view::EditCommand;
+mod formatting;
+mod palette;
 use gpui::{FocusHandle, KeyDownEvent};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Bar {
+    BreakpointRule,
+    DebugArguments,
+    Rename,
     Find,
     Line,
 }
@@ -12,11 +18,13 @@ pub(super) struct CommandState {
     pub input: Entity<EditorView>,
     pub bar: Option<Bar>,
     pub menu: Option<usize>,
+    pub palette: palette::Palette,
     selected: usize,
     focus: FocusHandle,
-    return_focus: Option<FocusHandle>,
+    pub(super) return_focus: Option<FocusHandle>,
     generation: u64,
     searching: bool,
+    formatting: bool,
     find_query: String,
 }
 impl CommandState {
@@ -25,17 +33,22 @@ impl CommandState {
             input: cx.new(|cx| EditorView::input("", cx)),
             bar: None,
             menu: None,
+            palette: palette::Palette::new(cx),
             selected: 0,
             focus: cx.focus_handle(),
             return_focus: None,
             generation: 0,
             searching: false,
+            formatting: false,
             find_query: String::new(),
         }
     }
 }
 #[derive(Clone, Copy)]
 enum Command {
+    Extensions,
+    Snippet(u64, usize, usize),
+    Transform(u64, usize, usize),
     New,
     Open,
     Folder,
@@ -46,10 +59,19 @@ enum Command {
     Quit,
     Edit(EditCommand),
     Find,
+    QuickOpen,
+    Palette,
+    Format,
+    FindWorkspace,
     NextMatch,
     PreviousMatch,
     Line,
     Files,
+    Git,
+    StartLanguage,
+    RenameSymbol,
+    DebugTool(ide::DebugAction),
+    Symbol(ide::Feature),
     Refresh,
     Output,
     Panels,
@@ -65,13 +87,17 @@ enum Command {
     Relocate,
     Export,
 }
-const MENU_NAMES: [&str; 6] = ["File", "Edit", "View", "Navigate", "Terminal", "Binary"];
+const MENU_NAMES: [&str; 8] = [
+    "File", "Edit", "View", "Navigate", "Terminal", "Binary", "Code", "Debug",
+];
 fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
     use Command::*;
+    use EditCommand::Lines;
     match menu {
         0 => vec![
             ("New File", "Ctrl+N", New),
             ("Open File…", "Ctrl+O", Open),
+            ("Quick Open…", "Ctrl+P", QuickOpen),
             ("Open Folder…", "", Folder),
             ("Inspect Binary…", "Ctrl+Shift+O", Inspect),
             ("Save", "Ctrl+S", Save),
@@ -85,18 +111,71 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
             ("Cut", "Ctrl+X", Edit(EditCommand::Cut)),
             ("Copy", "Ctrl+C", Edit(EditCommand::Copy)),
             ("Paste", "Ctrl+V", Edit(EditCommand::Paste)),
+            (
+                "Select Next Occurrence",
+                "Ctrl+D",
+                Edit(EditCommand::Cursor(ale_editor_core::AddCursor::NextMatch)),
+            ),
+            (
+                "Add Cursor Above",
+                "Ctrl+Alt+↑",
+                Edit(EditCommand::Cursor(ale_editor_core::AddCursor::Above)),
+            ),
+            (
+                "Add Cursor Below",
+                "Ctrl+Alt+↓",
+                Edit(EditCommand::Cursor(ale_editor_core::AddCursor::Below)),
+            ),
+            (
+                "Clear Extra Cursors",
+                "Esc",
+                Edit(EditCommand::Cursor(ale_editor_core::AddCursor::Clear)),
+            ),
             ("Select All", "Ctrl+A", Edit(EditCommand::SelectAll)),
             ("Find…", "Ctrl+F", Find),
+            ("Search Workspace…", "Ctrl+Shift+F", FindWorkspace),
         ],
         2 => vec![
+            ("Command Palette…", "Ctrl+Shift+P", Palette),
             ("Files Sidebar", "", Files),
             ("Refresh Files", "", Refresh),
+            ("Git Changes", "", Git),
+            ("Manage Extensions", "", Extensions),
             ("Output", "", Output),
             ("Toggle Bottom Panel", "Ctrl+B", Panels),
             ("Focus Editor", "Ctrl+Alt+E", Editor),
             ("Focus Terminal", "Ctrl+Alt+T", Terminal),
         ],
         3 => vec![
+            ("Rename Symbol…", "F2", RenameSymbol),
+            ("Start Language Server", "", StartLanguage),
+            ("Autocomplete", "Ctrl+Space", Symbol(ide::Feature::Complete)),
+            (
+                "Document Outline",
+                "Ctrl+Alt+O",
+                Symbol(ide::Feature::Outline),
+            ),
+            (
+                "Signature Help",
+                "Ctrl+Shift+Space",
+                Symbol(ide::Feature::Signature),
+            ),
+            ("Go to Definition", "F12", Symbol(ide::Feature::Definition)),
+            (
+                "Go to Implementation",
+                "Ctrl+F12",
+                Symbol(ide::Feature::Implementation),
+            ),
+            (
+                "Find References",
+                "Shift+F12",
+                Symbol(ide::Feature::References),
+            ),
+            (
+                "Hover Information",
+                "Ctrl+Shift+H",
+                Symbol(ide::Feature::Hover),
+            ),
             ("Go to Line…", "Ctrl+G", Line),
             ("Next Match", "F3", NextMatch),
             ("Previous Match", "Shift+F3", PreviousMatch),
@@ -111,6 +190,94 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
             ("Restart Shell", "", RestartTerminal),
             ("Stop Shell", "", StopTerminal),
         ],
+        6 => vec![
+            ("Format Document", "Alt+Shift+F", Format),
+            ("Select Line", "Ctrl+L", Edit(Lines(LineCommand::Select))),
+            ("Move Lines Up", "Alt+↑", Edit(Lines(LineCommand::MoveUp))),
+            (
+                "Move Lines Down",
+                "Alt+↓",
+                Edit(Lines(LineCommand::MoveDown)),
+            ),
+            (
+                "Duplicate Lines Above",
+                "Alt+Shift+↑",
+                Edit(Lines(LineCommand::DuplicateAbove)),
+            ),
+            (
+                "Duplicate Lines Below",
+                "Alt+Shift+↓",
+                Edit(Lines(LineCommand::DuplicateBelow)),
+            ),
+            (
+                "Delete Lines",
+                "Ctrl+Shift+K",
+                Edit(Lines(LineCommand::Delete)),
+            ),
+            ("Indent Lines", "Ctrl+]", Edit(Lines(LineCommand::Indent))),
+            ("Outdent Lines", "Ctrl+[", Edit(Lines(LineCommand::Outdent))),
+            (
+                "Toggle Line Comment",
+                "Ctrl+/",
+                Edit(Lines(LineCommand::ToggleComment)),
+            ),
+            (
+                "Surround with Parentheses",
+                "",
+                Edit(EditCommand::Surround('(', ')')),
+            ),
+            (
+                "Surround with Brackets",
+                "",
+                Edit(EditCommand::Surround('[', ']')),
+            ),
+            (
+                "Surround with Braces",
+                "",
+                Edit(EditCommand::Surround('{', '}')),
+            ),
+        ],
+        7 => vec![
+            (
+                "Program Arguments…",
+                "",
+                DebugTool(ide::DebugAction::Arguments),
+            ),
+            (
+                "Toggle Stop on Entry",
+                "",
+                DebugTool(ide::DebugAction::StopOnEntry),
+            ),
+            (
+                "Start / Continue",
+                "F5",
+                DebugTool(ide::DebugAction::Launch),
+            ),
+            (
+                "Toggle Breakpoint",
+                "F9",
+                DebugTool(ide::DebugAction::Toggle),
+            ),
+            (
+                "Edit Breakpoint Rule…",
+                "",
+                DebugTool(ide::DebugAction::EditBreakpoint),
+            ),
+            ("Pause", "F7", DebugTool(ide::DebugAction::Pause)),
+            ("Step Over", "F6", DebugTool(ide::DebugAction::Over)),
+            ("Step Into", "F11", DebugTool(ide::DebugAction::Into)),
+            ("Step Out", "Shift+F11", DebugTool(ide::DebugAction::Out)),
+            (
+                "Stop Debugging",
+                "Shift+F5",
+                DebugTool(ide::DebugAction::Stop),
+            ),
+            (
+                "Toggle Watch for Selection",
+                "",
+                DebugTool(ide::DebugAction::Watch),
+            ),
+        ],
         _ => vec![
             ("Compile Recovered C / Cancel", "", Compile),
             ("Toggle Relocated Replacement", "", Relocate),
@@ -121,23 +288,26 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
 impl AppShell {
     pub(super) fn dismiss_transient(&mut self, cx: &mut Context<Self>) {
         self.commands.bar = None;
+        self.commands.palette.visible = false;
         self.commands.menu = None;
         self.commands.generation = self.commands.generation.wrapping_add(1);
         cx.notify();
     }
     pub(super) fn open_menu(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.commands.menu.is_none() {
+        if self.commands.menu.is_none() && !self.commands.palette.visible {
             self.commands.return_focus = window.focused(cx);
         }
+        self.commands.palette.visible = false;
         self.commands.menu = Some(index);
         self.commands.selected = 0;
-        self.commands.focus.focus(window);
+        self.commands.focus.focus(window, cx);
         cx.notify();
     }
     pub(super) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commands.palette.visible = false;
         self.commands.menu = None;
         if let Some(focus) = self.commands.return_focus.take() {
-            focus.focus(window);
+            focus.focus(window, cx);
         } else {
             self.focus_active(window, cx);
         }
@@ -149,34 +319,65 @@ impl AppShell {
         }
         self.systems_active = false;
         if self.commands.bar != Some(bar) {
-            let text = if bar == Bar::Find {
-                self.commands.find_query.clone()
-            } else {
-                String::new()
+            let text = match bar {
+                Bar::Find => self.commands.find_query.clone(),
+                Bar::DebugArguments => self.debug_arguments(),
+                Bar::BreakpointRule => self.breakpoint_rule(),
+                _ => String::new(),
             };
             self.commands.input.update(cx, |input, cx| {
-                input.load(ale_editor_core::EditorBuffer::with_text(&text), cx)
+                input.load(ale_editor_core::EditorBuffer::with_text(&text), cx);
+                if matches!(bar, Bar::DebugArguments | Bar::BreakpointRule) {
+                    input.select_range(0..text.chars().count(), cx);
+                }
             });
         }
         self.commands.bar = Some(bar);
-        self.commands.input.read(cx).focus_handle(cx).focus(window);
+        self.commands
+            .input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
         cx.notify();
     }
     pub(super) fn run_command_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.commands.bar {
+            Some(Bar::BreakpointRule) => {
+                if self.save_breakpoint_rule(&self.commands.input.read(cx).text(), cx) {
+                    self.commands.bar = None;
+                    self.focus_active(window, cx);
+                }
+                cx.notify();
+            }
+            Some(Bar::DebugArguments) => {
+                if self.set_debug_arguments(&self.commands.input.read(cx).text()) {
+                    self.commands.bar = None;
+                    self.focus_active(window, cx);
+                }
+                cx.notify();
+            }
+            Some(Bar::Rename) => {
+                self.commands.bar = None;
+                self.focus_active(window, cx);
+                self.request_rename(self.commands.input.read(cx).text(), cx);
+            }
             Some(Bar::Find) => self.find_match(false, cx),
             Some(Bar::Line) => {
                 let text = self.commands.input.read(cx).text();
-                match text.trim().parse::<usize>() {
-                    Ok(line) if line > 0 && line <= self.editor.read(cx).line_count() => {
-                        self.editor
-                            .update(cx, |editor, cx| editor.go_to_line(line - 1, cx));
+                let (line, column) = text.trim().split_once(':').unwrap_or((text.trim(), "1"));
+                match (line.parse::<usize>(), column.parse::<usize>()) {
+                    (Ok(line), Ok(column))
+                        if column > 0 && line > 0 && line <= self.editor.read(cx).line_count() =>
+                    {
+                        self.editor.update(cx, |editor, cx| {
+                            editor.go_to_location(line - 1, column - 1, cx)
+                        });
                         self.commands.bar = None;
                         self.focus_active(window, cx);
                     }
                     _ => {
                         self.status = format!(
-                            "Enter a line from 1 to {}.",
+                            "Enter a line from 1 to {}, optionally followed by :column.",
                             self.editor.read(cx).line_count()
                         )
                     }
@@ -207,13 +408,14 @@ impl AppShell {
         let editor = self.editor.clone();
         let revision = editor.read(cx).content_revision();
         let selection = editor.read(cx).selection().range();
+        let origin = selection.clone();
         let snapshot = editor.read(cx).snapshot();
         self.commands.generation = self.commands.generation.wrapping_add(1);
         let generation = self.commands.generation;
         self.commands.searching = true;
         let work = cx
             .background_executor()
-            .spawn(async move { snapshot.find_literal(&query, 10_000) });
+            .spawn(async move { snapshot.navigate_literal(&query, origin, backwards) });
         cx.spawn(async move |this, cx| {
             let found = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -222,42 +424,15 @@ impl AppShell {
                     return;
                 }
                 if this.editor.entity_id() != editor.entity_id()
+                    || editor.read(cx).selection().range() != selection
                     || editor.read(cx).content_revision() != revision
                     || (input_active && input.read(cx).content_revision() != input_revision)
                 {
                     return;
                 }
-                let index = if backwards {
-                    found
-                        .ranges
-                        .iter()
-                        .rposition(|r| r.start < selection.start)
-                        .or_else(|| found.ranges.len().checked_sub(1))
-                } else {
-                    found
-                        .ranges
-                        .iter()
-                        .position(|r| r.start >= selection.end)
-                        .or(if found.ranges.is_empty() {
-                            None
-                        } else {
-                            Some(0)
-                        })
-                };
-                if let Some(index) = index {
-                    editor.update(cx, |editor, cx| {
-                        editor.select_range(found.ranges[index].clone(), cx)
-                    });
-                    this.status = format!(
-                        "Match {} of {}{}",
-                        index + 1,
-                        found.total,
-                        if found.total > found.ranges.len() {
-                            " (navigation limited to first 10,000; refine the query)"
-                        } else {
-                            ""
-                        }
-                    );
+                if let Some(hit) = found {
+                    editor.update(cx, |editor, cx| editor.select_range(hit.range, cx));
+                    this.status = format!("Match {} of {}", hit.ordinal, hit.total);
                 } else {
                     this.status = "No matches".into();
                 }
@@ -303,10 +478,31 @@ impl AppShell {
             }
             Find => self.open_bar(Bar::Find, window, cx),
             Line => self.open_bar(Bar::Line, window, cx),
+            Format => self.format_document(window, cx),
+            Palette => self.open_palette(window, cx),
+            QuickOpen => self.show_file_picker(window, cx),
+            FindWorkspace => self.show_workspace_search(window, cx),
             NextMatch => self.find_match(false, cx),
             PreviousMatch => self.find_match(true, cx),
+            Extensions => {
+                self.panel = Panel::Extensions;
+                self.panels_visible = true;
+                cx.notify();
+            }
+            Transform(generation, package, item) => {
+                self.run_transform(generation, package, item, window, cx)
+            }
+            Snippet(generation, package, item) => {
+                self.insert_snippet(generation, package, item, window, cx)
+            }
+            Git => self.git_refresh(cx),
+            DebugTool(action) => self.debug_action(action, window, cx),
+            RenameSymbol => self.open_bar(Bar::Rename, window, cx),
+            StartLanguage => self.start_language(window, cx),
+            Symbol(feature) => self.language_request(feature, window, cx),
             Files => {
                 self.explorer_visible = !self.explorer_visible;
+                self.schedule_session_checkpoint(cx);
             }
             Refresh => {
                 let paths = self.explorer_tree.refresh();
@@ -315,9 +511,11 @@ impl AppShell {
             Output => {
                 self.panel = Panel::Output;
                 self.panels_visible = true;
+                self.schedule_session_checkpoint(cx);
             }
             Panels => {
                 self.panels_visible = !self.panels_visible;
+                self.schedule_session_checkpoint(cx);
             }
             Editor => self.show_editor(window, cx),
             Assembly => self.show_systems(Lens::Assembly, window, cx),
@@ -411,7 +609,7 @@ impl AppShell {
             }))
     }
     pub(super) fn menu_popup(&self, index: usize, cx: &mut Context<Self>) -> Div {
-        let offsets = [0., 48., 98., 150., 231., 310.];
+        let offsets = [0., 48., 98., 150., 231., 310., 370., 422.];
         div()
             .absolute()
             .top(px(28.0))
@@ -487,23 +685,32 @@ impl AppShell {
             .border_b_1()
             .border_color(rgb(0x2a313c))
             .bg(rgb(0x15191f))
-            .child(if bar == Bar::Find { "Find" } else { "Line" })
+            .child(match bar {
+                Bar::BreakpointRule => "Breakpoint",
+                Bar::DebugArguments => "Arguments",
+                Bar::Rename => "New name",
+                Bar::Find => "Find",
+                Bar::Line => "Line",
+            })
             .child(
                 div()
                     .w(px(280.0))
                     .h(px(24.0))
                     .child(self.commands.input.clone()),
             )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(0x8590a3))
-                    .child(if bar == Bar::Find {
-                        "Enter / F3 next · Shift+F3 previous · Esc close"
-                    } else {
-                        "Enter to go · Esc cancel"
-                    }),
-            )
+            .child(div().text_size(px(11.0)).text_color(rgb(0x8590a3)).child(
+                if bar == Bar::BreakpointRule {
+                    "if x > 0  ·  hit 3  ·  log x = {x}  ·  blank to stop every time"
+                } else if bar == Bar::DebugArguments {
+                    "Quote values with spaces · Enter to save · Esc cancel"
+                } else if bar == Bar::Rename {
+                    "Enter to preview symbol rename · Esc cancel"
+                } else if bar == Bar::Find {
+                    "Enter / F3 next · Shift+F3 previous · Esc close"
+                } else {
+                    "Line or line:column · Enter to go · Esc cancel"
+                },
+            ))
     }
 }
 
@@ -555,6 +762,18 @@ mod tests {
             assert_eq!(e.text(), "different");
             assert_eq!(e.selection().range(), 9..9);
         });
+    }
+    #[gpui::test]
+    fn goto_column_counts_scalars_and_rejects_zero(cx: &mut TestAppContext) {
+        let (shell, cx) = cx.add_window_view(AppShell::new);
+        cx.simulate_input("aaa\nλ🙂b");
+        cx.dispatch_action(GoToLine);
+        cx.simulate_input("2:0");
+        cx.simulate_keystrokes("enter ctrl-a");
+        cx.simulate_input("2:3");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("!");
+        cx.update(|_, cx| assert_eq!(shell.read(cx).editor.read(cx).text(), "aaa\nλ🙂!b"));
     }
     #[gpui::test]
     fn goto_validates_one_based_lines_and_menu_escape_restores_focus(cx: &mut TestAppContext) {

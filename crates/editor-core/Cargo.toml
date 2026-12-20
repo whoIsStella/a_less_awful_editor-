@@ -6,4 +6,9 @@ publish = false
 
 [dependencies]
 ropey.workspace = true
+memchr = "2.7"
 unicode-segmentation = "1.12"
+
+[[bench]]
+name = "responsiveness"
+harness = false

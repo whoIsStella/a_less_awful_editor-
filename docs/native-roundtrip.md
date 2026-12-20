@@ -11,6 +11,8 @@ initial part of a broader systems workbench, not a general binary relinker.
 Build and configure the [native decompiler](../tools/native-decompiler/README.md).
 The compiler path is `/usr/bin/cc`. No compiler packages are installed by the
 editor. This path currently requires Linux and x86-64 ELF output.
+To check your installation before opening a project, run the
+[fixture acceptance suite](../tools/native-decompiler/README.md#verify-the-complete-round-trip).
 
 ## Round trip
 

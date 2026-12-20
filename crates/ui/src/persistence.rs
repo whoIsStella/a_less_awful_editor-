@@ -8,21 +8,32 @@ use std::{
     time::SystemTime,
 };
 
+#[cfg(windows)]
+mod windows;
+
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DiskVersion {
     bytes: Vec<u8>,
     modified: Option<SystemTime>,
+    #[cfg(windows)]
+    identity: windows::Identity,
     #[cfg(unix)]
     identity: (u64, u64, u32, u32, u32, u64),
 }
 
 impl DiskVersion {
-    fn new(bytes: Vec<u8>, meta: &Metadata) -> Self {
-        Self {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    fn new(bytes: Vec<u8>, meta: &Metadata, _file: &File) -> std::io::Result<Self> {
+        Ok(Self {
             bytes,
             modified: meta.modified().ok(),
+            #[cfg(windows)]
+            identity: windows::identity(_file)?,
             #[cfg(unix)]
             identity: {
                 use std::os::unix::fs::MetadataExt;
@@ -35,7 +46,7 @@ impl DiskVersion {
                     meta.nlink(),
                 )
             },
-        }
+        })
     }
 }
 
@@ -57,7 +68,7 @@ impl From<std::io::Error> for SaveError {
     }
 }
 
-fn checked_path(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn checked_path(path: &Path) -> Result<PathBuf, String> {
     let path = if path.is_absolute() {
         path.to_owned()
     } else {
@@ -68,6 +79,8 @@ fn checked_path(path: &Path) -> Result<PathBuf, String> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("Paths containing '..' are unsupported; choose an absolute path.".into());
     }
+    #[cfg(windows)]
+    windows::validate_path(&path)?;
     for ancestor in path.ancestors() {
         match fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.file_type().is_symlink() => return Err(
@@ -80,7 +93,9 @@ fn checked_path(path: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn read_version(path: &Path) -> Result<Option<(DiskVersion, Metadata)>, String> {
+// Keep the opened descriptor until metadata checks finish. Reopening the
+// path for attribute checks could accidentally validate a different file.
+fn read_version(path: &Path) -> Result<Option<(DiskVersion, Metadata, File)>, String> {
     checked_path(path)?;
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -93,13 +108,25 @@ fn read_version(path: &Path) -> Result<Option<(DiskVersion, Metadata)>, String> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        // Darwin rejects combining O_NOFOLLOW with O_NOFOLLOW_ANY.
+        // The latter protects every path component, including the leaf.
+        #[cfg(target_os = "macos")]
+        let nofollow = libc::O_NOFOLLOW_ANY;
+        #[cfg(not(target_os = "macos"))]
+        let nofollow = libc::O_NOFOLLOW;
+        options.custom_flags(nofollow | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path).map_err(|e| e.to_string())?;
     let before = file.metadata().map_err(|e| e.to_string())?;
     if !before.is_file() {
         return Err("Only regular files are supported.".into());
     }
+    let initial = DiskVersion::new(Vec::new(), &before, &file).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     (&file)
         .take(MAX_BYTES + 1)
@@ -109,17 +136,17 @@ fn read_version(path: &Path) -> Result<Option<(DiskVersion, Metadata)>, String> 
         return Err("Files larger than 16 MiB are not supported.".into());
     }
     let after = file.metadata().map_err(|e| e.to_string())?;
-    if DiskVersion::new(Vec::new(), &before) != DiskVersion::new(Vec::new(), &after)
-        || after.len() != bytes.len() as u64
-    {
+    let mut version = DiskVersion::new(Vec::new(), &after, &file).map_err(|e| e.to_string())?;
+    if initial != version || after.len() != bytes.len() as u64 {
         return Err("The file changed while being read. Try again.".into());
     }
-    Ok(Some((DiskVersion::new(bytes, &after), after)))
+    version.bytes = bytes;
+    Ok(Some((version, after, file)))
 }
 
 pub(crate) fn load(path: &Path) -> Result<Loaded, String> {
     let path = checked_path(path)?;
-    let (version, _) = read_version(&path)?.ok_or("The selected file no longer exists.")?;
+    let (version, _, _) = read_version(&path)?.ok_or("The selected file no longer exists.")?;
     let text = std::str::from_utf8(&version.bytes).map_err(
         |_| "Unsupported encoding: only strict UTF-8 is supported; no bytes were replaced.",
     )?;
@@ -156,8 +183,19 @@ fn save_impl(
     before_commit: impl FnOnce(),
 ) -> Result<DiskVersion, SaveError> {
     save_with_directory_sync(path, snapshot, expected, before_commit, |parent| {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "macos")))]
         File::open(parent)?.sync_all()?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let directory = File::open(parent)?;
+            // std::fs::File::sync_all uses F_FULLFSYNC on Darwin. Use
+            // fsync for directory entries after fully syncing file contents.
+            // SAFETY: The directory owns its descriptor throughout this call.
+            if unsafe { libc::fsync(directory.as_raw_fd()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
         #[cfg(not(unix))]
         let _ = parent;
         Ok(())
@@ -181,6 +219,96 @@ pub(crate) fn save_with_directory_sync(
     )
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn require_plain_metadata(file: &File) -> Result<(), SaveError> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    // SAFETY: The live descriptor and null, zero-length buffer query the
+    // list size without writing data. Reject errors and nonempty lists.
+    #[cfg(target_os = "linux")]
+    let count = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0) };
+    #[cfg(target_os = "macos")]
+    let count =
+        unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0, libc::XATTR_SHOWCOMPRESSION) };
+    if count != 0 {
+        return Err(SaveError::Failed("Files with extended attributes/ACLs (or unreadable attributes) are unsupported. Use Save As.".into()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        // Darwin ACLs are separate from extended attributes. Request only
+        // ATTR_CMN_EXTENDED_SECURITY. An empty ACL response consists of a
+        // 32-bit result length and one attrreference_t with zero data bytes.
+        // FSOPT_REPORT_FULLSIZE makes any larger (truncated) response fail.
+        let mut request = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_EXTENDED_SECURITY,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let mut reply = [0u32; 3];
+        // SAFETY: Both initialized buffers live for the entire syscall. The
+        // reply buffer is 4-byte aligned and passed with its exact byte size.
+        let status = unsafe {
+            libc::fgetattrlist(
+                fd,
+                std::ptr::from_mut(&mut request).cast(),
+                reply.as_mut_ptr().cast(),
+                size_of_val(&reply),
+                libc::FSOPT_REPORT_FULLSIZE,
+            )
+        };
+        if status != 0
+            || reply[0] as usize != size_of_val(&reply)
+            || reply[2] != 0
+            || file.metadata()?.st_flags() != 0
+        {
+            return Err(SaveError::Failed("Files with ACLs, BSD flags or unreadable security metadata are unsupported. Use Save As.".into()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_overwrite(metadata: &Metadata, file: &File, temporary: &File) -> Result<(), SaveError> {
+    if metadata.permissions().readonly() {
+        return Err(SaveError::Failed(
+            "File is read-only. Use Save As to choose another destination.".into(),
+        ));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ours = temporary.metadata()?;
+        if metadata.nlink() != 1
+            || ours.nlink() != 1
+            || metadata.mode() & 0o7000 != 0
+            || metadata.uid() != ours.uid()
+            || metadata.gid() != ours.gid()
+        {
+            return Err(SaveError::Failed("Hard links, special permission bits, or differing ownership are unsupported. Use Save As.".into()));
+        }
+        // Reject inherited ACLs on the replacement too, before copying bytes.
+        require_plain_metadata(file)?;
+        require_plain_metadata(temporary)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        windows::validate_overwrite(file, temporary)?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (file, temporary);
+        Err(SaveError::Failed(
+            "Overwriting existing files is unsupported on this system. Use Save As.".into(),
+        ))
+    }
+}
+
 fn save_with_hooks(
     path: &Path,
     snapshot: &TextSnapshot,
@@ -191,47 +319,15 @@ fn save_with_hooks(
 ) -> Result<DiskVersion, SaveError> {
     let path = checked_path(path).map_err(SaveError::Failed)?;
     let current = read_version(&path).map_err(SaveError::Failed)?;
-    if current.as_ref().map(|(version, _)| version) != expected {
-        return Err(SaveError::Conflict(current.map(|(v, _)| v)));
-    }
-    // Metadata-preserving overwrite is supported only on Linux.
-    #[cfg(not(target_os = "linux"))]
-    if current.is_some() {
-        return Err(SaveError::Failed("Overwriting existing files is currently supported only on Linux. Use Save As with a new destination.".into()));
+    if current.as_ref().map(|(version, _, _)| version) != expected {
+        return Err(SaveError::Conflict(current.map(|(v, _, _)| v)));
     }
     let parent = path
         .parent()
         .ok_or_else(|| SaveError::Failed("No parent directory.".into()))?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    if let Some((_, metadata)) = &current {
-        if metadata.permissions().readonly() {
-            return Err(SaveError::Failed(
-                "File is read-only. Use Save As to choose another destination.".into(),
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let ours = temporary.as_file().metadata()?;
-            if metadata.nlink() != 1
-                || metadata.mode() & 0o7000 != 0
-                || metadata.uid() != ours.uid()
-                || metadata.gid() != ours.gid()
-            {
-                return Err(SaveError::Failed("Hard links, special permission bits, or differing ownership are unsupported. Use Save As.".into()));
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            let file = File::open(&path)?;
-            // SAFETY: a valid owned descriptor and null buffer with size zero
-            // ask Linux for the attribute-list size without writing memory.
-            let count = unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) };
-            if count != 0 {
-                return Err(SaveError::Failed("Files with extended attributes/ACLs (or unreadable attributes) are unsupported. Use Save As.".into()));
-            }
-        }
+    if let Some((_, metadata, file)) = &current {
+        validate_overwrite(metadata, file, temporary.as_file())?;
     }
     write_temporary(snapshot, temporary.as_file_mut())?;
     temporary.flush()?;
@@ -240,11 +336,13 @@ fn save_with_hooks(
             "Saving more than 16 MiB is unsupported. Buffer retained.".into(),
         ));
     }
-    if let Some((_, metadata)) = &current {
+    #[cfg(unix)]
+    if let Some((_, metadata, _)) = &current {
         temporary
             .as_file()
             .set_permissions(metadata.permissions())?;
     }
+    drop(current);
     temporary.as_file().sync_all()?;
     let mut bytes = Vec::new();
     snapshot.write_to(&mut bytes)?;
@@ -255,26 +353,98 @@ fn save_with_hooks(
     {
         return Err(SaveError::Failed("Unsupported control characters in the buffer. Remove them before saving; disk is unchanged.".into()));
     }
-    let version = DiskVersion::new(bytes, &temporary.as_file().metadata()?);
+    #[cfg(not(windows))]
+    let version = DiskVersion::new(bytes, &temporary.as_file().metadata()?, temporary.as_file())?;
     before_commit();
-    let latest = read_version(&path)
-        .map_err(SaveError::Failed)?
-        .map(|(v, _)| v);
-    if latest.as_ref() != expected {
-        return Err(SaveError::Conflict(latest));
+    #[cfg(windows)]
+    windows::verify_stage(&mut temporary, &bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // persist() renames a path. Do not install a substitute or remove
+        // somebody else's file if the staging name was reused.
+        let staged = fs::symlink_metadata(temporary.path())?;
+        if (staged.dev(), staged.ino()) != (version.identity.0, version.identity.1) {
+            temporary.disable_cleanup(true);
+            return Err(SaveError::Failed(
+                "The temporary file was replaced. Save cancelled.".into(),
+            ));
+        }
+        let observed = DiskVersion::new(Vec::new(), &staged, temporary.as_file())?;
+        if staged.len() != version.bytes.len() as u64
+            || observed.identity != version.identity
+            || observed.modified != version.modified
+        {
+            return Err(SaveError::Failed(
+                "The temporary file changed. Save cancelled.".into(),
+            ));
+        }
+        // Check the bytes through the original descriptor as well. A
+        // same-length write can leave the timestamp unchanged.
+        use std::io::Seek;
+        let staged = temporary.as_file_mut();
+        staged.rewind()?;
+        let mut scratch = [0u8; 16 * 1024];
+        for expected in version.bytes.chunks(scratch.len()) {
+            let chunk = &mut scratch[..expected.len()];
+            staged.read_exact(chunk)?;
+            if chunk != expected {
+                return Err(SaveError::Failed(
+                    "The temporary file contents changed. Save cancelled.".into(),
+                ));
+            }
+        }
     }
-    if expected.is_none() {
-        temporary
-            .persist_noclobber(&path)
-            .map_err(|e| SaveError::Failed(e.error.to_string()))?;
-    } else {
+    let latest = read_version(&path).map_err(SaveError::Failed)?;
+    if latest.as_ref().map(|(v, _, _)| v) != expected {
+        return Err(SaveError::Conflict(latest.map(|(v, _, _)| v)));
+    }
+    if let Some((_, metadata, file)) = &latest {
+        validate_overwrite(metadata, file, temporary.as_file())?;
+    }
+    drop(latest);
+    if let Some(_expected) = expected {
+        #[cfg(windows)]
+        windows::persist(temporary, &path, _expected, &bytes)?;
+        #[cfg(not(windows))]
         temporary
             .persist(&path)
             .map_err(|e| SaveError::Failed(e.error.to_string()))?;
+    } else {
+        temporary
+            .persist_noclobber(&path)
+            .map_err(|e| SaveError::Failed(e.error.to_string()))?;
     }
+    #[cfg(windows)]
+    let version = {
+        // Win32 may finalize timestamps only after all write handles close.
+        let observed = read_version(&path).map_err(|reason| {
+            SaveError::Failed(format!(
+                "File installed but verification failed ({reason}). Buffer remains dirty."
+            ))
+        })?;
+        match observed {
+            Some((version, _, _)) if version.bytes == bytes => version,
+            _ => {
+                return Err(SaveError::Failed(
+                    "File installed but changed during verification. Buffer remains dirty.".into(),
+                ));
+            }
+        }
+    };
     sync_directory(parent).map_err(|e| SaveError::Failed(format!(
         "File replaced, but directory sync failed ({e}). Durability is uncertain; buffer remains dirty.")))?;
     Ok(version)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture() -> tempfile::TempDir {
+    // On macOS /var can alias /private/var. Fixtures use physical paths
+    // so the parent symlink restriction remains active under test.
+    #[cfg(target_os = "macos")]
+    return tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    #[cfg(not(target_os = "macos"))]
+    tempfile::tempdir().unwrap()
 }
 
 #[cfg(test)]
@@ -287,7 +457,7 @@ mod tests {
 
     #[test]
     fn unicode_lf_crlf_mixed_and_bom_round_trip_exactly() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture();
         for text in [
             "",
             "a\nb\n",
@@ -307,7 +477,7 @@ mod tests {
 
     #[test]
     fn save_as_is_create_only_until_explicit_overwrite_of_observed_version() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture();
         let path = dir.path().join("new");
         save(&path, &snapshot("one"), None).unwrap();
         let Err(SaveError::Conflict(observed)) = save(&path, &snapshot("two"), None) else {
@@ -320,7 +490,7 @@ mod tests {
 
     #[test]
     fn external_change_deletion_and_second_change_require_new_decision() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture();
         let path = dir.path().join("file");
         fs::write(&path, "initial").unwrap();
         let loaded = load(&path).unwrap();
@@ -345,7 +515,7 @@ mod tests {
 
     #[test]
     fn late_conflict_preserves_destination_and_cleans_temporary_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture();
         let path = dir.path().join("file");
         fs::write(&path, "initial").unwrap();
         let loaded = load(&path).unwrap();
@@ -359,7 +529,7 @@ mod tests {
 
     #[test]
     fn failed_temporary_write_keeps_destination_and_dirty_buffer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture();
         let path = dir.path().join("file");
         fs::write(&path, "original").unwrap();
         let mut loaded = load(&path).unwrap();
@@ -384,7 +554,7 @@ mod tests {
 
     #[test]
     fn directory_sync_failure_reports_uncertain_durability_after_replace() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture();
         let path = dir.path().join("file");
         fs::write(&path, "original").unwrap();
         let mut loaded = load(&path).unwrap();
@@ -411,13 +581,15 @@ mod tests {
 
     #[test]
     fn same_length_external_replacement_is_a_conflict() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture();
         let path = dir.path().join("file");
         let replacement = dir.path().join("replacement");
         fs::write(&path, "original").unwrap();
         fs::write(&replacement, "original").unwrap();
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
-        File::open(&replacement)
+        OpenOptions::new()
+            .write(true)
+            .open(&replacement)
             .unwrap()
             .set_times(fs::FileTimes::new().set_modified(modified))
             .unwrap();
@@ -444,7 +616,7 @@ mod tests {
 
     #[test]
     fn delete_and_recreate_during_save_requires_new_consent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture();
         let path = dir.path().join("file");
         fs::write(&path, "initial").unwrap();
         let loaded = load(&path).unwrap();
@@ -457,11 +629,11 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn late_readonly_or_metadata_change_is_not_silently_overwritten() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture();
         let path = dir.path().join("file");
         fs::write(&path, "initial").unwrap();
         let loaded = load(&path).unwrap();
@@ -477,9 +649,129 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn altered_staging_bytes_are_not_installed_even_when_size_matches() {
+        let dir = fixture();
+        let path = dir.path().join("file");
+        fs::write(&path, "initial").unwrap();
+        let loaded = load(&path).unwrap();
+        let result = save_with_hooks(
+            &path,
+            &snapshot("mine"),
+            Some(&loaded.version),
+            || {},
+            |_, file| file.write_all(b"oops"),
+            |_| panic!("wrong bytes must never be committed"),
+        );
+        assert!(matches!(result, Err(SaveError::Failed(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"initial");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn substituted_staging_name_is_neither_installed_nor_deleted() {
+        let dir = fixture();
+        let path = dir.path().join("file");
+        fs::write(&path, "initial").unwrap();
+        let loaded = load(&path).unwrap();
+        let mut substituted = PathBuf::new();
+        let result = save_impl(&path, &snapshot("mine"), Some(&loaded.version), || {
+            substituted = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p != &path)
+                .unwrap();
+            fs::remove_file(&substituted).unwrap();
+            fs::write(&substituted, "outside").unwrap();
+        });
+        assert!(matches!(result, Err(SaveError::Failed(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"initial");
+        assert_eq!(fs::read(&substituted).unwrap(), b"outside");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn late_extended_attribute_is_not_silently_discarded() {
+        use std::os::fd::AsRawFd;
+        let dir = fixture();
+        let path = dir.path().join("file");
+        fs::write(&path, "initial").unwrap();
+        let loaded = load(&path).unwrap();
+        let result = save_impl(&path, &snapshot("mine"), Some(&loaded.version), || {
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            let name = c"user.editor";
+            let value = b"keep";
+            // SAFETY: A live descriptor, NUL-terminated attribute name, and
+            // valid input bytes of the exact specified length.
+            #[cfg(target_os = "linux")]
+            let status = unsafe {
+                libc::fsetxattr(
+                    file.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            };
+            #[cfg(target_os = "macos")]
+            let status = unsafe {
+                libc::fsetxattr(
+                    file.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"initial");
+        assert!(require_plain_metadata(&File::open(&path).unwrap()).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extended_acl_and_bsd_flags_are_preserved_by_refusing_overwrite() {
+        use std::os::fd::AsRawFd;
+        let dir = fixture();
+        for name in ["acl", "flags"] {
+            let path = dir.path().join(name);
+            fs::write(&path, "initial").unwrap();
+            if name == "acl" {
+                assert!(
+                    std::process::Command::new("/bin/chmod")
+                        .args(["+a", "everyone allow read"])
+                        .arg(&path)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            } else {
+                let file = File::open(&path).unwrap();
+                // SAFETY: The descriptor is open and owned by this fixture.
+                assert_eq!(
+                    unsafe { libc::fchflags(file.as_raw_fd(), libc::UF_HIDDEN) },
+                    0
+                );
+            }
+            let loaded = load(&path).unwrap();
+            let result = save(&path, &snapshot("mine"), Some(&loaded.version));
+            assert!(
+                matches!(result, Err(SaveError::Failed(_))),
+                "{name} {result:?}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"initial");
+        }
+    }
+
     #[test]
     fn invalid_utf8_binary_directory_and_missing_file_are_rejected() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture();
         let path = dir.path().join("file");
         for bytes in [b"a\0b".as_slice(), b"\xff\xfe", b"\x01"] {
             fs::write(&path, bytes).unwrap();
@@ -492,7 +784,7 @@ mod tests {
 
     #[test]
     fn failed_save_keeps_buffer_dirty_and_destination_intact() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture();
         let path = dir.path().join("file");
         fs::write(&path, "original").unwrap();
         let mut loaded = load(&path).unwrap();
@@ -505,7 +797,7 @@ mod tests {
 
     #[test]
     fn save_in_flight_uses_a_defined_snapshot_and_undo_finds_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture();
         let path = dir.path().join("file");
         let mut buffer = EditorBuffer::new();
         buffer.insert("captured");
@@ -518,11 +810,11 @@ mod tests {
         assert!(!buffer.is_dirty());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn readonly_hardlink_symlink_and_symlink_parent_are_rejected() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = fixture();
         let path = dir.path().join("file");
         fs::write(&path, "original").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();

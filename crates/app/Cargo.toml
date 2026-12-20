@@ -6,4 +6,8 @@ publish = false
 
 [dependencies]
 gpui.workspace = true
+gpui_platform = { version = "=0.3.0", features = ["x11", "wayland"] }
 ale-ui.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -429,7 +429,7 @@ impl Workbench {
     pub fn show(&mut self, lens: Lens, window: &mut Window, cx: &mut Context<Self>) {
         self.lens = lens;
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
     pub(super) fn source_path(&self, location: &SourceLocation) -> PathBuf {
@@ -1353,7 +1353,7 @@ impl Render for Workbench {
                         .border_color(rgb(if command == self.command { 0x7aa2f7 } else { 0x15191f }))
                         .when(command == self.command, |tab| tab.text_color(rgb(0xd4dce7)))
                         .on_click(cx.listener(move |this, _, window, cx| { this.command = command; this.preview = None;
-                            this.input.read(cx).focus_handle(cx).focus(window); cx.notify(); }))
+                            this.input.read(cx).focus_handle(cx).focus(window, cx); cx.notify(); }))
                 }))
                 .child(div().flex_1())
 )

@@ -186,7 +186,7 @@ mod tests {
         let before = image.bytes().to_vec();
         let (source, cx) =
             cx.add_window_view(|_, cx| EditorView::new("int roundtrip(int x){return x+7;}", cx));
-        cx.update(|window, cx| source.read(cx).focus_handle(cx).focus(window));
+        cx.update(|window, cx| source.read(cx).focus_handle(cx).focus(window, cx));
         let workbench =
             cx.update(|_, cx| cx.new(|cx| Workbench::new(PathBuf::from("fixture.elf"), image, cx)));
         cx.run_until_parked();

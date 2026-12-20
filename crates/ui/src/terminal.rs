@@ -27,6 +27,11 @@ pub(crate) fn init_keymap(cx: &mut App) {
     cx.bind_keys(
         [
             "ctrl-n",
+            "ctrl-p",
+            "ctrl-space",
+            "ctrl-shift-h",
+            "ctrl-shift-p",
+            "ctrl-shift-f",
             "ctrl-f",
             "ctrl-g",
             "f3",
@@ -243,7 +248,7 @@ impl Terminal {
             message: String::new(),
         };
         view.start();
-        view.focus.focus(window);
+        view.focus.focus(window, cx);
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -259,7 +264,7 @@ impl Terminal {
     }
     pub(crate) fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start();
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
@@ -318,7 +323,9 @@ impl Terminal {
             .session
             .as_ref()
             .is_some_and(|s| s.state.lock().unwrap().parser.screen().application_cursor());
-        let bytes = if k.modifiers.control && !k.modifiers.shift && key.len() == 1 {
+        let bytes = if k.modifiers.control && key == "space" {
+            Some(vec![0])
+        } else if k.modifiers.control && !k.modifiers.shift && key.len() == 1 {
             let byte = key.as_bytes()[0];
             Some(vec![if byte == b' ' {
                 0
@@ -407,6 +414,8 @@ impl Terminal {
                 let _ = line.paint(
                     bounds.origin + point(px(0.0), px(row as f32 * 18.0)),
                     px(18.0),
+                    gpui::TextAlign::Left,
+                    None,
                     window,
                     cx,
                 );
@@ -444,7 +453,7 @@ impl Render for Terminal {
             .key_context("Terminal")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
                 if let Some(session) = &this.session {
                     let mut state = session.state.lock().unwrap();
                     let screen = state.parser.screen_mut();
@@ -457,7 +466,7 @@ impl Render for Terminal {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, _| this.focus.focus(window)),
+                cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
             )
             .child(
                 div()

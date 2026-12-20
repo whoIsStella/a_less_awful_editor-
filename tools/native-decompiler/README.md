@@ -5,25 +5,53 @@ Java, shell command evaluation, target execution, account or network service.
 The worker is trusted executable code selected by the user; process limits are
 not a security sandbox. The default editor works without it.
 
-Install Python 3, a C/C++ compiler, make, binutils, and zlib development files.
-On Debian/Ubuntu-derived Linux systems:
+Use a Linux x86-64 machine with Python 3.9 or newer, a C/C++ compiler,
+make, binutils and zlib development files. On Debian or Ubuntu, run
 
 ```sh
 sudo apt-get install build-essential binutils zlib1g-dev python3
 ```
 
-Run these commands from the project folder to build the worker in a separate cache:
+### Build the worker
+
+Run these commands from the project folder. Use a private cache outside the
+repository and keep it available at the configured path.
 
 ```sh
-python3 tools/native-decompiler/build.py --work-dir /tmp/ale-native-cache
-python3 tools/native-decompiler/test_worker.py --worker /tmp/ale-native-cache/ale-native-decompiler
-ALE_DECOMPILER=/tmp/ale-native-cache/ale-native-decompiler cargo run --locked -p a-less-awful-editor
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/ale-native-decompiler"
+python3 tools/native-decompiler/build.py --work-dir "$cache"
+python3 tools/native-decompiler/test_worker.py --worker "$cache/ale-native-decompiler"
+ALE_DECOMPILER="$cache/ale-native-decompiler" cargo run --locked -p a-less-awful-editor
 ```
 
-The build downloads the pinned native sources when absent. It does not install
-packages or use sudo. Keep the generated cache available at the configured path.
-The build verifies the downloaded sources before compilation. The pinned
-upstream revision is `c4273522017788fb67c30058ffd5bbdf291fcc40` (Apache-2.0).
+The first build downloads the native and x86 language sources from GitHub.
+It verifies the pinned file set and the Git blob hash of each source before
+compilation. The upstream revision is
+`c4273522017788fb67c30058ffd5bbdf291fcc40` (Apache-2.0). Subsequent builds
+can reuse the verified sources and compiled tools. The worker build relinks
+the backend if its checksum, executable mode or build stamp fails validation.
+Only reuse a cache you trust. A writable cache also contains the compiler
+outputs and local build stamps.
+
+### Verify the complete round trip
+
+On a machine set up for the [editor build](../../README.md#linux-setup),
+run the same acceptance check as Linux CI.
+
+```sh
+bash scripts/check-native-worker.sh "${XDG_CACHE_HOME:-$HOME/.cache}/ale-native-decompiler"
+```
+
+This runs the Python protocol and cache tests, builds or reuses the pinned
+worker, checks its output against binutils, then runs the gated Rust test
+through the editor adapter. The Rust test builds a temporary arithmetic
+fixture, edits its recovered expression, exports a new file and checks the
+behavior of both copies on several inputs. It also checks that the original
+bytes are unchanged. Only the test's own disposable programs run. Set
+`ALE_NATIVE_JOBS` to 1 through 8 to adjust the default of two compiler jobs.
+Use a fresh empty cache to force a clean build.
+
+### Configure the editor
 
 The repository's `scripts/native-worker` adapter uses the absolute cache
 directory in `ALE_NATIVE_CACHE`. If unset, it uses `ale-native-decompiler` under

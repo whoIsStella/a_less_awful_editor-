@@ -5,8 +5,14 @@
 
 use std::{collections::VecDeque, ops::Range};
 
+mod lines;
+mod literal;
+mod multi;
+pub use lines::LineCommand;
+pub use multi::AddCursor;
+
 use ropey::Rope;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
 const HISTORY_LIMIT: usize = 256;
 
@@ -47,6 +53,7 @@ pub enum Movement {
 struct Snapshot {
     text: Rope,
     selection: Selection,
+    secondary: Vec<Selection>,
     revision: u64,
 }
 
@@ -64,7 +71,55 @@ pub struct SearchResults {
     pub total: usize,
 }
 
+pub struct SearchHit {
+    pub range: Range<usize>,
+    pub ordinal: usize,
+    pub total: usize,
+}
+
 impl TextSnapshot {
+    /// Count every occurrence while retaining only a candidate and wrap target.
+    /// Compare byte positions and convert just the chosen match to scalar offsets.
+    pub fn navigate_literal(
+        &self,
+        query: &str,
+        selection: Range<usize>,
+        backwards: bool,
+    ) -> Option<SearchHit> {
+        if query.is_empty() {
+            return None;
+        }
+        let boundary = self
+            .text
+            .try_char_to_byte(if backwards {
+                selection.start
+            } else {
+                selection.end
+            })
+            .ok()?;
+        let mut wrap = None;
+        let mut candidate = None;
+        let mut total = 0;
+        literal::scan(self.text.slice(..), query, |byte| {
+            total += 1;
+            if backwards || wrap.is_none() {
+                wrap = Some((byte, total));
+            }
+            if (backwards && byte < boundary)
+                || (!backwards && candidate.is_none() && byte >= boundary)
+            {
+                candidate = Some((byte, total));
+            }
+            false
+        });
+        let (byte, ordinal) = candidate.or(wrap)?;
+        Some(SearchHit {
+            range: self.text.byte_to_char(byte)..self.text.byte_to_char(byte + query.len()),
+            ordinal,
+            total,
+        })
+    }
+
     pub fn find_literal(&self, query: &str, limit: usize) -> SearchResults {
         let mut result = SearchResults {
             ranges: Vec::new(),
@@ -73,16 +128,61 @@ impl TextSnapshot {
         if query.is_empty() {
             return result;
         }
-        let text = self.text.to_string();
-        for (offset, matched) in text.match_indices(query) {
+        literal::scan(self.text.slice(..), query, |offset| {
             result.total += 1;
             if result.ranges.len() < limit {
                 result.ranges.push(
-                    self.text.byte_to_char(offset)..self.text.byte_to_char(offset + matched.len()),
+                    self.text.byte_to_char(offset)..self.text.byte_to_char(offset + query.len()),
                 );
             }
-        }
+            false
+        });
         result
+    }
+
+    /// Zero-based UTF-16 code units on a single logical line (LSP).
+    pub fn utf16_point(&self, offset: usize) -> Option<(usize, usize)> {
+        let line = self.text.try_char_to_line(offset).ok()?;
+        let start = self.text.line_to_char(line);
+        Some((
+            line,
+            self.text.char_to_utf16_cu(offset) - self.text.char_to_utf16_cu(start),
+        ))
+    }
+    pub fn utf16_offset(&self, line: usize, column: usize) -> Option<usize> {
+        if line >= self.text.len_lines() {
+            return None;
+        }
+        let start = self.text.line_to_char(line);
+        let units = self.text.char_to_utf16_cu(start).checked_add(column)?;
+        let offset = self.text.try_utf16_cu_to_char(units).ok()?;
+        if self.text.char_to_utf16_cu(offset) != units
+            || self.text.char_to_line(offset) != line
+            || (offset > start && self.text.get_char(offset - 1) == Some('\r'))
+        {
+            return None;
+        }
+        Some(offset)
+    }
+    pub fn end_offset(&self) -> usize {
+        self.text.len_chars()
+    }
+    /// Read one character at a Unicode scalar offset without flattening the rope.
+    pub fn char_at(&self, offset: usize) -> Option<char> {
+        self.text.get_char(offset)
+    }
+
+    pub fn identifier_prefix(&self, caret: usize) -> (usize, String) {
+        let caret = caret.min(self.text.len_chars());
+        let mut chars = self.text.chars_at(caret);
+        let mut start = caret;
+        while let Some(c) = chars.prev() {
+            if !(c.is_alphanumeric() || c == '_') {
+                break;
+            }
+            start -= 1;
+        }
+        (start, self.text.slice(start..caret).to_string())
     }
 
     pub fn write_to(&self, writer: impl std::io::Write) -> std::io::Result<()> {
@@ -94,6 +194,7 @@ impl TextSnapshot {
 pub struct EditorBuffer {
     text: Rope,
     selection: Selection,
+    secondary: Vec<Selection>,
     preferred_column: Option<usize>,
     undo: VecDeque<Snapshot>,
     redo: Vec<Snapshot>,
@@ -119,6 +220,7 @@ impl EditorBuffer {
         Self {
             text: Rope::from_str(text),
             selection: Selection::default(),
+            secondary: Vec::new(),
             preferred_column: None,
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -132,6 +234,17 @@ impl EditorBuffer {
                 _ => "\n",
             },
         }
+    }
+
+    /// Restore a draft while retaining its unsaved state.
+    pub fn recovered(text: &str, dirty: bool, anchor: usize, head: usize) -> Self {
+        let mut buffer = Self::with_text(text);
+        if dirty {
+            buffer.revision = 1;
+            buffer.next_revision = 2;
+        }
+        buffer.set_selection(anchor.min(buffer.len_chars()), head.min(buffer.len_chars()));
+        buffer
     }
 
     pub fn text_snapshot(&self) -> TextSnapshot {
@@ -194,6 +307,10 @@ impl EditorBuffer {
         self.position(self.selection.head)
     }
 
+    pub fn len_bytes(&self) -> usize {
+        self.text.len_bytes()
+    }
+
     pub fn len_chars(&self) -> usize {
         self.text.len_chars()
     }
@@ -206,6 +323,10 @@ impl EditorBuffer {
         self.selection
     }
 
+    pub fn newline(&self) -> &'static str {
+        self.newline
+    }
+
     pub fn selected_text(&self) -> String {
         self.text.slice(self.selection.range()).to_string()
     }
@@ -215,6 +336,7 @@ impl EditorBuffer {
     }
 
     pub fn set_selection(&mut self, anchor: usize, head: usize) {
+        self.secondary.clear();
         self.selection = Selection {
             anchor: anchor.min(self.len_chars()),
             head: head.min(self.len_chars()),
@@ -237,6 +359,10 @@ impl EditorBuffer {
     }
 
     pub fn move_cursor(&mut self, movement: Movement, extend: bool) {
+        if self.has_multiple() {
+            self.move_multiple(movement, extend);
+            return;
+        }
         let range = self.selection.range();
         let caret = self.selection.head;
         let position = self.cursor();
@@ -337,10 +463,18 @@ impl EditorBuffer {
     }
 
     pub fn insert(&mut self, text: &str) {
+        if self.has_multiple() {
+            self.apply_multiple(|_, _, _| text.to_owned());
+            return;
+        }
         self.replace_range(self.selection.range(), text);
     }
 
     pub fn backspace(&mut self) {
+        if self.has_multiple() {
+            self.delete_multiple(true);
+            return;
+        }
         let mut range = self.selection.range();
         if range.is_empty() {
             range.start = self.previous_boundary(range.start);
@@ -349,6 +483,10 @@ impl EditorBuffer {
     }
 
     pub fn delete_forward(&mut self) {
+        if self.has_multiple() {
+            self.delete_multiple(false);
+            return;
+        }
         let mut range = self.selection.range();
         if range.is_empty() {
             range.end = self.next_boundary(range.end);
@@ -423,54 +561,56 @@ impl EditorBuffer {
     }
 
     pub fn snap_boundary(&self, offset: usize) -> usize {
-        let offset = offset.min(self.len_chars());
-        let line = self.text.char_to_line(offset);
-        let mut position = self.line_start(line);
-        for grapheme in self.line_text(line).unwrap_or_default().graphemes(true) {
-            let next = position + grapheme.chars().count();
-            if next > offset {
-                break;
-            }
-            position = next;
+        if offset >= self.len_chars() {
+            return self.len_chars();
         }
-        position
+        // The previous boundary before the next scalar is the boundary
+        // at or immediately preceding this offset.
+        self.previous_boundary(offset + 1)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        if offset == 0 {
-            return 0;
-        }
-        let mut line = self.text.char_to_line(offset);
-        if self.line_start(line) == offset {
-            line = line.saturating_sub(1);
-        }
-        let mut position = self.line_start(line);
-        for grapheme in self.line_text(line).unwrap_or_default().graphemes(true) {
-            let next = position + grapheme.chars().count();
-            if next >= offset {
-                return position;
-            }
-            position = next;
-        }
-        position
+        self.boundary(offset, false)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        let line = self.text.char_to_line(offset);
-        let mut position = self.line_start(line);
-        for grapheme in self.line_text(line).unwrap_or_default().graphemes(true) {
-            position += grapheme.chars().count();
-            if position > offset {
-                return position;
+        self.boundary(offset, true)
+    }
+
+    /// Walk only the rope chunks needed by the Unicode grapheme rules. A
+    /// cluster, flag sequence or emoji with joiners may span many chunks.
+    fn boundary(&self, offset: usize, forward: bool) -> usize {
+        let byte = self.text.char_to_byte(offset);
+        let mut cursor = GraphemeCursor::new(byte, self.text.len_bytes(), true);
+        let mut at = byte;
+        loop {
+            let (chunk, start, _, _) = self.text.chunk_at_byte(at);
+            let result = if forward {
+                cursor.next_boundary(chunk, start)
+            } else {
+                cursor.prev_boundary(chunk, start)
+            };
+            match result {
+                Ok(Some(n)) => return self.text.byte_to_char(n),
+                Ok(None) => return if forward { self.len_chars() } else { 0 },
+                Err(GraphemeIncomplete::PrevChunk) => at = start - 1,
+                Err(GraphemeIncomplete::NextChunk) => at = start + chunk.len(),
+                Err(GraphemeIncomplete::PreContext(n)) => {
+                    let (context, origin, _, _) = self.text.chunk_at_byte(n - 1);
+                    cursor.provide_context(&context[..n - origin], origin);
+                }
+                Err(GraphemeIncomplete::InvalidOffset) => {
+                    unreachable!("cursor and chunk must agree")
+                }
             }
         }
-        self.len_chars()
     }
 
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             text: self.text.clone(),
             selection: self.selection,
+            secondary: self.secondary.clone(),
             revision: self.revision,
         }
     }
@@ -479,6 +619,7 @@ impl EditorBuffer {
         self.revision = snapshot.revision;
         self.text = snapshot.text;
         self.selection = snapshot.selection;
+        self.secondary = snapshot.secondary;
         self.preferred_column = None;
     }
 
@@ -727,6 +868,29 @@ mod navigation_search_tests {
         assert_eq!(snapshot.find_literal("\r\n", 10).ranges, vec![4..6]);
     }
     #[test]
+    fn navigation_crosses_storage_limit_and_wraps_in_both_directions() {
+        let snapshot = EditorBuffer::with_text(&"λ🙂".repeat(10_002)).text_snapshot();
+        let hit = snapshot
+            .navigate_literal("🙂", 19999..20000, false)
+            .unwrap();
+        assert_eq!(
+            (hit.ordinal, hit.total, hit.range),
+            (10001, 10002, 20001..20002)
+        );
+        assert_eq!(
+            snapshot.navigate_literal("🙂", 1..2, true).unwrap().ordinal,
+            10002
+        );
+        assert_eq!(
+            snapshot
+                .navigate_literal("🙂", 20003..20004, false)
+                .unwrap()
+                .ordinal,
+            1
+        );
+        assert!(snapshot.navigate_literal("", 0..0, false).is_none());
+    }
+    #[test]
     fn match_storage_is_bounded_without_losing_total() {
         let b = EditorBuffer::with_text("aaaa");
         assert_eq!(
@@ -752,5 +916,29 @@ mod navigation_search_tests {
         assert_eq!(b.selection().head, 15);
         assert_eq!(b.text_in_range(0..b.len_chars()), original);
         assert!(!b.is_dirty());
+    }
+
+    #[test]
+    fn rope_boundaries_agree_with_contiguous_unicode_segmentation() {
+        use unicode_segmentation::UnicodeSegmentation;
+        for s in [
+            "a\r\ne\u{301}👩‍💻क्‍ष🇵🇹🇺🇳🇨🇦\t".repeat(350),
+            format!("A{}B", "\u{301}".repeat(2400)),
+            "🇵🇹🇨🇦🇺".repeat(300),
+            "👩‍👩‍👧‍👦".repeat(200),
+        ] {
+            let b = EditorBuffer::with_text(&s);
+            let mut start = 0;
+            for g in s.graphemes(true) {
+                let end = start + g.chars().count();
+                assert_eq!(b.previous_boundary(end), start, "end {end}");
+                assert_eq!(b.next_boundary(start), end, "start {start}");
+                assert_eq!(b.snap_boundary(start), start);
+                if end > start + 1 {
+                    assert_eq!(b.snap_boundary(end - 1), start);
+                }
+                start = end;
+            }
+        }
     }
 }
