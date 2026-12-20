@@ -209,6 +209,7 @@ dependencies = [
  "ale-host-tools",
  "ale-languages",
  "ale-systems-core",
+ "flate2",
  "git2",
  "globset",
  "gpui",
