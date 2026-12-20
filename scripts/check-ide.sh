@@ -13,4 +13,13 @@ if [[ -z "${ALE_RUSTFMT:-}" ]] && command -v rustup >/dev/null; then
     fi
 fi
 cargo test --locked -p ale-ui --lib -- --include-ignored ide::
+# An incorrect exact filter normally exits successfully with zero tests.
+case_name=workspace_search_ui::workflow_test::project_edit_build_diagnose_and_rerun
+report=$(mktemp)
+trap 'rm -f "$report"' EXIT
+cargo test --locked -p ale-ui --lib -- --include-ignored --exact "$case_name" | tee "$report"
+grep -Fxq "test $case_name ... ok" "$report" || {
+    echo "Project workflow acceptance did not complete." >&2
+    exit 1
+}
 cargo test --locked -p ale-host-tools -- --include-ignored

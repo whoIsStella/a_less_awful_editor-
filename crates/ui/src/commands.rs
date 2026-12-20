@@ -69,6 +69,10 @@ enum Command {
     Files,
     Git,
     StartLanguage,
+    ProjectBuild,
+    ProjectTests,
+    ProjectStop,
+    Diagnostic,
     RenameSymbol,
     DebugTool(ide::DebugAction),
     Symbol(ide::Feature),
@@ -87,8 +91,8 @@ enum Command {
     Relocate,
     Export,
 }
-const MENU_NAMES: [&str; 8] = [
-    "File", "Edit", "View", "Navigate", "Terminal", "Binary", "Code", "Debug",
+const MENU_NAMES: [&str; 9] = [
+    "File", "Edit", "View", "Navigate", "Terminal", "Binary", "Code", "Debug", "Build",
 ];
 fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
     use Command::*;
@@ -236,6 +240,12 @@ fn items(menu: usize) -> Vec<(&'static str, &'static str, Command)> {
                 "",
                 Edit(EditCommand::Surround('{', '}')),
             ),
+        ],
+        8 => vec![
+            ("Build Project", "Ctrl+Shift+B", ProjectBuild),
+            ("Run All Tests", "", ProjectTests),
+            ("Next Build Diagnostic", "F8", Diagnostic),
+            ("Cancel Build or Tests", "", ProjectStop),
         ],
         7 => vec![
             (
@@ -496,6 +506,10 @@ impl AppShell {
                 self.insert_snippet(generation, package, item, window, cx)
             }
             Git => self.git_refresh(cx),
+            ProjectBuild => self.request_project(project::Action::Build, window, cx),
+            ProjectTests => self.request_project(project::Action::TestAll, window, cx),
+            ProjectStop => self.cancel_project(cx),
+            Diagnostic => self.next_diagnostic(window, cx),
             DebugTool(action) => self.debug_action(action, window, cx),
             RenameSymbol => self.open_bar(Bar::Rename, window, cx),
             StartLanguage => self.start_language(window, cx),
@@ -609,7 +623,7 @@ impl AppShell {
             }))
     }
     pub(super) fn menu_popup(&self, index: usize, cx: &mut Context<Self>) -> Div {
-        let offsets = [0., 48., 98., 150., 231., 310., 370., 422.];
+        let offsets = [0., 48., 98., 150., 231., 310., 370., 422., 484.];
         div()
             .absolute()
             .top(px(28.0))

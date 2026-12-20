@@ -11,7 +11,7 @@ pub(crate) struct Ide {
     language: lsp::Language,
     polling: bool,
 }
-fn pane() -> Div {
+pub(super) fn pane() -> Div {
     div()
         .size_full()
         .flex()
@@ -21,7 +21,7 @@ fn pane() -> Div {
         .text_size(px(12.))
         .text_color(rgb(0xc8d0df))
 }
-fn bar() -> Div {
+pub(super) fn bar() -> Div {
     div()
         .flex()
         .flex_shrink_0()
@@ -30,7 +30,7 @@ fn bar() -> Div {
         .h(px(28.))
         .overflow_hidden()
 }
-fn button(
+pub(super) fn button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<gpui::SharedString>,
 ) -> gpui::Stateful<Div> {
@@ -63,6 +63,7 @@ impl Ide {
 impl AppShell {
     pub(crate) fn watch_tool_exit(cx: &mut Context<Self>) {
         cx.on_app_quit(|s, cx| {
+            s.project.stop();
             let language = s.ide.language.shutdown();
             let debug = s.ide.debugger.shutdown();
             let a = cx.background_executor().spawn(async move { language() });

@@ -3,12 +3,13 @@ mod cli;
 mod reuse;
 
 use ale_ui::{
-    AppShell, Close, CommandPalette, CompleteWord, DebugLaunch, DebugPause, DebugStop,
-    DocumentOutline, Find, FindNext, FindPrevious, FindWorkspace, FocusEditor, FocusTerminal,
-    FormatDocument, GoToLine, InspectBinary, NewDocument, NextDocument, Open, OpenFolder, OpenMenu,
-    QuickOpen, Quit, RenameSymbol, Save, SaveAs, ShowAssembly, ShowBytes, ShowEditor, ShowOverview,
-    SignatureHelp, StepInto, StepOut, StepOver, SymbolDefinition, SymbolHover,
-    SymbolImplementation, SymbolReferences, ToggleBreakpoint, TogglePanels,
+    AppShell, BuildProject, Close, CommandPalette, CompleteWord, DebugLaunch, DebugPause,
+    DebugStop, DocumentOutline, Find, FindNext, FindPrevious, FindWorkspace, FocusEditor,
+    FocusTerminal, FormatDocument, GoToLine, InspectBinary, NewDocument, NextBuildDiagnostic,
+    NextDocument, Open, OpenFolder, OpenMenu, QuickOpen, Quit, RenameSymbol, Save, SaveAs,
+    ShowAssembly, ShowBytes, ShowEditor, ShowOverview, SignatureHelp, StepInto, StepOut, StepOver,
+    SymbolDefinition, SymbolHover, SymbolImplementation, SymbolReferences, ToggleBreakpoint,
+    TogglePanels,
 };
 use gpui::{
     App, AppContext, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
@@ -118,6 +119,8 @@ fn main() {
             shortcut(cx, "secondary-3", ShowAssembly),
             shortcut(cx, "secondary-4", ShowBytes),
             shortcut(cx, "secondary-b", TogglePanels),
+            shortcut(cx, "secondary-shift-b", BuildProject),
+            KeyBinding::new("f8", NextBuildDiagnostic, None),
             shortcut(cx, "secondary-s", Save),
             shortcut(cx, "secondary-shift-s", SaveAs),
             shortcut(cx, "secondary-w", Close),
