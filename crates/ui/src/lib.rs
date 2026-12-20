@@ -6,6 +6,7 @@ mod host_tool;
 mod ide;
 mod multi_open;
 mod persistence;
+mod project;
 pub mod prompts;
 mod quick_open;
 mod recompiler;
@@ -65,6 +66,8 @@ actions!(
         QuickOpen,
         CommandPalette,
         FormatDocument,
+        BuildProject,
+        NextBuildDiagnostic,
         CompleteWord,
         DebugLaunch,
         ToggleBreakpoint,
@@ -109,6 +112,7 @@ enum Intent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
+    Build,
     Extensions,
     Git,
     Language,
@@ -120,6 +124,7 @@ enum Panel {
 impl Panel {
     fn label(self) -> &'static str {
         match self {
+            Self::Build => "BUILD",
             Self::Extensions => "EXTENSIONS",
             Self::Git => "GIT",
             Self::Language => "LANGUAGE",
@@ -131,7 +136,7 @@ impl Panel {
 
     fn message(self) -> &'static str {
         match self {
-            Self::Git | Self::Debug | Self::Language | Self::Extensions => "",
+            Self::Build | Self::Git | Self::Debug | Self::Language | Self::Extensions => "",
             Self::Terminal => "Select Terminal to start a shell.",
             Self::Output => "Open: Ctrl+O | Find: Ctrl+F | Go to line: Ctrl+G | Menus: F10",
         }
@@ -145,6 +150,7 @@ pub struct AppShell {
     quit_approvals: Vec<(gpui::EntityId, u64)>,
     commands: commands::CommandState,
     ide: ide::Ide,
+    project: project::Project,
     extensions: ide::Extensions,
     session: session_ui::SessionState,
     quick_open: quick_open::FilePicker,
@@ -292,6 +298,7 @@ impl AppShell {
             quit_approvals: Vec::new(),
             commands,
             ide: Default::default(),
+            project: Default::default(),
             extensions: Default::default(),
             session: session_ui::SessionState::new(cx),
             quick_open,
@@ -425,6 +432,7 @@ impl AppShell {
     }
 
     fn select_folder(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.project = project::Project::default();
         self.ide.reset_folder();
         self.begin_session(path.clone(), window, cx);
         if let Some(terminal) = &self.terminal {
@@ -943,6 +951,7 @@ impl Render for AppShell {
         };
         let tabs = [
             Panel::Terminal,
+            Panel::Build,
             Panel::Output,
             Panel::Git,
             Panel::Language,
@@ -955,6 +964,7 @@ impl Render for AppShell {
             let label = match panel {
                 Panel::Terminal => "Terminal",
                 Panel::Output => "Output",
+                Panel::Build => "Build",
                 Panel::Git => "Git",
                 Panel::Language => "Language",
                 Panel::Debug => "Debug",
@@ -987,6 +997,10 @@ impl Render for AppShell {
         .collect::<Vec<_>>();
         div()
             .capture_key_down(cx.listener(Self::completion_key))
+            .on_action(cx.listener(|s, _: &BuildProject, w, cx| {
+                s.request_project(project::Action::Build, w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &NextBuildDiagnostic, w, cx| s.next_diagnostic(w, cx)))
             .on_action(cx.listener(|s, _: &DebugLaunch, w, cx| {
                 s.debug_action(ide::DebugAction::Launch, w, cx)
             }))
@@ -1292,6 +1306,9 @@ impl Render for AppShell {
                         })
                         .when(self.panel == Panel::Language, |v| {
                             v.child(div().flex_1().min_h_0().child(self.language_view(cx)))
+                        })
+                        .when(self.panel == Panel::Build, |v| {
+                            v.child(div().flex_1().min_h_0().child(self.project_view(cx)))
                         })
                         .when(self.panel == Panel::Git, |v| {
                             v.child(div().flex_1().min_h_0().child(self.git_view(cx)))

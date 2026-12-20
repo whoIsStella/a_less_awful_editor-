@@ -1,3 +1,7 @@
+#[cfg(all(test, target_os = "linux"))]
+#[path = "project/workflow_test.rs"]
+mod workflow_test;
+
 use super::*;
 use sha2::{Digest, Sha256};
 use std::sync::{

@@ -119,6 +119,9 @@ Inspection and byte patching work without it.
 | Search open folder | Ctrl+Shift+F |
 | Go to line or line:column | Ctrl+G |
 | Move / select by word | Ctrl+Left/Right / Ctrl+Shift+Left/Right |
+| Build saved CMake project | Ctrl+Shift+B |
+| Next compiler diagnostic | F8 |
+| Run all or one CTest case | Build → Run All Tests or Build panel → Tests |
 | Focus editor / terminal | Ctrl+Alt+E / Ctrl+Alt+T |
 | Inspect binary | Ctrl+Shift+O |
 | Text / overview / assembly / bytes | Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 |
@@ -130,7 +133,11 @@ Application shortcuts use Command on macOS. Text editing uses the bindings in
 the shell; Ctrl+Alt+E returns focus to the editor. Ctrl+C interrupts and
 Ctrl+Shift+V pastes. Restart and Stop live in the Terminal menu.
 
-Opening a folder does not run anything. Run your build command yourself.
+Opening a folder does not run anything. For a trusted CMake project, save
+the source files you changed and choose **Build → Build Project**. Click a
+diagnostic to open its location. Pick one test in the **Build** panel to
+rebuild and run it alone. See the [project workflow](docs/project-workflow.md)
+for prerequisites and a two-file example.
 
 ## Current limits
 
