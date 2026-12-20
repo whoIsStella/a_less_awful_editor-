@@ -690,10 +690,7 @@ mod tests {
             [("-a", "+c"), ("-b", ""), (" same", " same"), ("", "+new")]
         );
     }
-    #[test]
-    fn stage_reviewed_hunk_and_reverse_it_without_overwriting_worktree() {
-        let dir = crate::persistence::fixture();
-        let root = dir.path();
+    fn three_file_change(root: &Path) -> String {
         git(root, &["init"]);
         git(root, &["config", "core.autocrlf", "false"]);
         let path = root.join("hello world.c");
@@ -721,6 +718,15 @@ mod tests {
             .replace("line 29", "last");
         fs::write(&path, &changed).unwrap();
         fs::write(root.join("untracked"), "new file\n").unwrap();
+        changed
+    }
+
+    #[test]
+    fn stage_reviewed_hunk_and_reverse_it_without_overwriting_worktree() {
+        let dir = crate::persistence::fixture();
+        let root = dir.path();
+        let changed = three_file_change(root);
+        let path = root.join("hello world.c");
         let report = query(root, Request::Changes).unwrap();
         assert_eq!(report.files.len(), 3);
         assert!(
@@ -773,6 +779,62 @@ mod tests {
             .unwrap();
         git(root, &["add", "hello world.c"]);
         assert!(query(root, Request::Apply(work.clone(), None)).is_err());
+        assert_eq!(git(root, &["show", ":hello world.c"]), changed);
+    }
+
+    #[gpui::test]
+    fn refresh_after_external_staging_updates_git_panel(cx: &mut gpui::TestAppContext) {
+        let dir = crate::persistence::fixture();
+        let root = dir.path();
+        let changed = three_file_change(root);
+        let path = Path::new("hello world.c");
+        let (shell, cx) = cx.add_window_view(AppShell::new);
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.select_folder(root.to_owned(), window, cx);
+                s.git_refresh(cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                let files = &s.ide.git.report.files;
+                assert_eq!(files.len(), 3);
+                assert!(files.iter().any(|f| f.staged && f.status == Delta::Renamed));
+                let work = files.iter().find(|f| !f.staged && f.path == path).unwrap();
+                s.run_git(Request::Apply(work.clone(), Some(1)), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let files = &shell.read(cx).ide.git.report.files;
+            for (staged, line) in [(false, "+zero"), (true, "+last")] {
+                let file = files
+                    .iter()
+                    .find(|f| f.path == path && f.staged == staged)
+                    .unwrap();
+                assert_eq!(file.hunks.len(), 1);
+                assert!(file.hunks[0].iter().any(|l| l == line));
+            }
+        });
+        let partial = git(root, &["diff", "--cached", "--", "hello world.c"]);
+        assert!(partial.contains("+last") && !partial.contains("+zero"));
+
+        git(root, &["add", "hello world.c"]);
+        cx.update(|_, cx| shell.update(cx, |s, cx| s.git_refresh(cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(s.panels_visible && s.panel == Panel::Git);
+            let state = &s.ide.git;
+            assert!(!state.busy && state.error.is_empty(), "{}", state.error);
+            let files = &state.report.files;
+            assert!(!files.iter().any(|f| f.path == path && !f.staged));
+            let staged = files.iter().find(|f| f.path == path && f.staged).unwrap();
+            assert_eq!(staged.hunks.len(), 2);
+        });
+        let staged = git(root, &["diff", "--cached", "--", "hello world.c"]);
+        assert!(staged.contains("+zero") && staged.contains("+last"));
         assert_eq!(git(root, &["show", ":hello world.c"]), changed);
     }
 
